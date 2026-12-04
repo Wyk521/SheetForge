@@ -3,7 +3,7 @@ use super::{
     Page, SheetForge,
 };
 use crate::model::{header_key, MergeMode, SourceTable, TransformOp};
-use cpui::{IconName, Side, TableColumn, Ui};
+use cpui::{ButtonVariant, IconName, TableColumn, Ui};
 use std::collections::{BTreeSet, HashMap};
 
 const TRANSFORMS: [(Option<TransformOp>, &str); 5] = [
@@ -28,6 +28,7 @@ pub(super) struct MappingView {
     target: String,
     transform_draft: Option<TransformOp>,
     order_selected: Option<usize>,
+    show_order_tab: bool,
 }
 
 impl MappingView {
@@ -173,34 +174,8 @@ fn find_same_table_conflicts(tables: &[SourceTable]) -> BTreeSet<Field> {
 
 impl SheetForge {
     pub(super) fn mapping_page(&mut self, ui: &mut Ui<'_>) {
-        let busy = self.job.is_some();
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.title("合并规则");
-            ui.spacer();
-            if ui
-                .select(
-                    &mut self.options.mode,
-                    &[
-                        (MergeMode::Manual, "修正表头"),
-                        (MergeMode::Intersection, "列名交集"),
-                    ],
-                )
-                .w(135)
-                .disabled(busy)
-                .changed()
-            {
-                self.refresh_plan();
-            }
-            if ui
-                .button("清洗与筛选")
-                .icon(IconName::Filter)
-                .outline()
-                .disabled(busy)
-                .clicked()
-            {
-                ui.open_dialog("cleaning");
-            }
-        });
+        let busy = self.is_busy();
+        self.rules_strip(ui, busy);
         let any_enabled = self.sources.iter().any(|table| table.enabled);
         if !any_enabled {
             ui.column()
@@ -211,63 +186,189 @@ impl SheetForge {
                 .bordered()
                 .rounded_lg()
                 .children(|ui| {
-                    ui.heading("选择要合并的工作表");
+                    ui.heading("请先在「01 数据源」选择要合并的工作表");
                     if ui.button("前往数据源").outline().clicked() {
                         self.page = Page::Sources;
                     }
                 });
-        } else {
-            match self.options.mode {
-                MergeMode::Manual => self.mapping_editor(ui, busy),
-                MergeMode::Intersection => self.output_order(ui, busy),
-            }
+            return;
         }
-        self.cleaning_sheet(ui, busy);
-        self.order_sheet(ui, busy);
+        match self.options.mode {
+            MergeMode::Manual => self.mapping_editor(ui, busy),
+            MergeMode::Intersection => self.output_order(ui, busy, None),
+        }
+    }
+
+    fn rules_strip(&mut self, ui: &mut Ui<'_>, busy: bool) {
+        let mut rebuild = false;
+        let mut changed = false;
+        let mut go_preview = false;
+        let any_enabled = self.sources.iter().any(|table| table.enabled);
+        ui.column()
+            .w_fill()
+            .px(14)
+            .py(10)
+            .gap(8)
+            .bg_surface()
+            .bordered()
+            .rounded_lg()
+            .disabled(busy)
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.text("合并方式").text_sm().font_semibold();
+                    ui.row().gap(4).items_center().children(|ui| {
+                        for (mode, label, tip) in [
+                            (
+                                MergeMode::Manual,
+                                "修正表头",
+                                "按字段名对齐所有启用表，可改名、清洗与拆分字段",
+                            ),
+                            (
+                                MergeMode::Intersection,
+                                "列名交集",
+                                "只保留所有启用表共同拥有的列",
+                            ),
+                        ] {
+                            let active = self.options.mode == mode;
+                            if ui
+                                .button(label)
+                                .variant(if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .small()
+                                .tooltip(tip)
+                                .clicked()
+                                && !active
+                            {
+                                self.options.mode = mode;
+                                rebuild = true;
+                            }
+                        }
+                    });
+                    let border = ui.theme().border;
+                    ui.column().w(1).h(18).bg(border).children(|_| {});
+                    rebuild |= ui
+                        .checkbox(&mut self.options.include_source_file, "附加来源文件列")
+                        .changed();
+                    rebuild |= ui
+                        .checkbox(&mut self.options.include_source_sheet, "附加来源工作表列")
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.options.deduplicate, "删除重复行")
+                        .changed();
+                    ui.spacer();
+                    if ui
+                        .button("下一步：输出预览")
+                        .icon_end(IconName::ArrowRight)
+                        .outline()
+                        .small()
+                        .disabled(!any_enabled)
+                        .clicked()
+                    {
+                        go_preview = true;
+                    }
+                });
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("按字段筛选").text_sm().font_semibold();
+                    let (columns, missing) =
+                        filter_column_choices(&self.headers, &mut self.options.filter_column);
+                    changed |= ui
+                        .select(&mut self.options.filter_column, &columns)
+                        .aria_label("筛选字段")
+                        .small()
+                        .w(210)
+                        .changed();
+                    if missing && ui.button("清除缺失").outline().small().clicked() {
+                        self.options.filter_column.clear();
+                        changed = true;
+                    }
+                    changed |= ui
+                        .text_input(&mut self.options.filter_text)
+                        .placeholder("包含文本（留空表示不筛选）")
+                        .aria_label("筛选文本")
+                        .small()
+                        .w(230)
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.options.filter_exclude, "排除匹配行")
+                        .changed();
+                });
+            });
+        if rebuild {
+            self.refresh_plan();
+        } else if changed {
+            self.invalidate_results();
+        }
+        if go_preview {
+            self.page = Page::Output;
+        }
     }
 
     fn mapping_editor(&mut self, ui: &mut Ui<'_>, busy: bool) {
-        ui.row().w_fill().items_center().gap(7).children(|ui| {
-            let mut changed = ui
-                .text_input(&mut self.mapping_view.query)
-                .placeholder("查找源字段或目标字段")
-                .icon(IconName::Search)
-                .w_fill()
-                .changed();
-            changed |= ui
-                .text_input(&mut self.mapping_view.source_query)
-                .placeholder("筛选来源工作表")
-                .w(166)
-                .changed();
-            changed |= ui
-                .checkbox(&mut self.mapping_view.only_shared, "仅多表")
-                .changed();
-            if changed {
-                self.mapping_view.filter(&self.sources);
+        let wide = ui.available_width() >= 1060.0;
+        if !wide {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                if ui
+                    .button("字段映射")
+                    .variant(if !self.mapping_view.show_order_tab {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .small()
+                    .clicked()
+                {
+                    self.mapping_view.show_order_tab = false;
+                }
+                if ui
+                    .button(format!("输出列顺序 ({})", self.headers.len()))
+                    .variant(if self.mapping_view.show_order_tab {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .small()
+                    .clicked()
+                {
+                    self.mapping_view.show_order_tab = true;
+                }
+            });
+            if self.mapping_view.show_order_tab {
+                self.output_order(ui, busy, None);
+                return;
             }
-            if ui
-                .button("输出列顺序")
-                .outline()
-                .disabled(self.headers.is_empty())
-                .clicked()
-            {
-                ui.open_dialog("output-order");
-            }
-        });
-        ui.row().fill().gap(12).children(|ui| {
+        }
+
+        ui.row().fill().gap(10).children(|ui| {
             ui.column().fill().gap(8).children(|ui| {
-                ui.text(format_args!(
-                    "{} 组字段 · {} 列输出",
-                    self.mapping_view.visible.len(),
-                    self.headers.len()
-                ))
-                .text_sm()
-                .muted();
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    let mut changed = ui
+                        .text_input(&mut self.mapping_view.query)
+                        .placeholder("查找源字段或目标字段")
+                        .icon(IconName::Search)
+                        .small()
+                        .w_fill()
+                        .changed();
+                    changed |= ui
+                        .text_input(&mut self.mapping_view.source_query)
+                        .placeholder("筛选来源表")
+                        .small()
+                        .w(140)
+                        .changed();
+                    changed |= ui
+                        .checkbox(&mut self.mapping_view.only_shared, "仅多表")
+                        .changed();
+                    if changed {
+                        self.mapping_view.filter(&self.sources);
+                    }
+                });
                 let view = &mut self.mapping_view;
                 let cols = [
                     TableColumn::new("源字段").w_fill(),
                     TableColumn::new("目标字段").w_fill(),
-                    TableColumn::new("来源").w(51),
+                    TableColumn::new("来源").w(48),
                 ];
                 if ui
                     .table(&cols, view.visible.len())
@@ -285,13 +386,16 @@ impl SheetForge {
                 }
             });
             self.group_details(ui, busy);
+            if wide {
+                self.output_order(ui, busy, Some(240.0));
+            }
         });
     }
 
     fn group_details(&mut self, ui: &mut Ui<'_>, busy: bool) {
         let Some(index) = self.mapping_view.group_index() else {
             ui.column()
-                .w(340)
+                .w(335)
                 .h_fill()
                 .center()
                 .gap(7)
@@ -300,8 +404,8 @@ impl SheetForge {
                 .bordered()
                 .rounded_lg()
                 .children(|ui| {
-                    ui.text("选择字段组").font_semibold();
-                    ui.text("调整目标字段名、清洗方式或应用范围。")
+                    ui.text("点击左侧字段开始调整").font_semibold();
+                    ui.text("可统一改名、设置空格/大小写清洗，或勾选单个来源拆出改名。")
                         .text_sm()
                         .muted();
                 });
@@ -330,9 +434,9 @@ impl SheetForge {
         let mut preview = None;
         let danger = ui.theme().danger;
         ui.column()
-            .w(340)
+            .w(335)
             .h_fill()
-            .p(13)
+            .p(12)
             .gap(8)
             .bg_surface()
             .bordered()
@@ -340,7 +444,7 @@ impl SheetForge {
             .children(|ui| {
                 ui.text(&group.name)
                     .font_bold()
-                    .text_size(16)
+                    .text_size(15)
                     .w_fill()
                     .truncate()
                     .tooltip(&group.name);
@@ -361,6 +465,7 @@ impl SheetForge {
                         .text_input(&mut view.target)
                         .aria_label("目标字段名")
                         .placeholder("目标字段名")
+                        .small()
                         .w_fill()
                         .disabled(busy)
                         .response();
@@ -385,6 +490,7 @@ impl SheetForge {
                     if ui
                         .select(&mut chosen_transform, choices)
                         .aria_label("清洗规则")
+                        .small()
                         .w_fill()
                         .disabled(busy)
                         .changed()
@@ -430,7 +536,7 @@ impl SheetForge {
                 ui.separator();
                 ui.list(matching_len)
                     .fill()
-                    .row_height(36)
+                    .row_height(34)
                     .show(|ui, position| {
                         let (member, (table_index, field_index)) = view.matching[position];
                         let table = &self.sources[table_index];
@@ -445,7 +551,7 @@ impl SheetForge {
                                     table.display_name(),
                                     field.source_index + 1
                                 ))
-                                .tooltip("将此来源纳入编辑范围")
+                                .tooltip("勾选后仅修改已选来源")
                                 .disabled(busy)
                                 .changed()
                             {
@@ -539,96 +645,41 @@ impl SheetForge {
         }
     }
 
-    fn cleaning_sheet(&mut self, ui: &mut Ui<'_>, busy: bool) {
-        let mut rebuild = false;
-        let mut changed = false;
-        ui.sheet("cleaning")
-            .side(Side::Right)
-            .size(385)
-            .title("清洗与筛选")
-            .children(|ui| {
-                ui.column().w_fill().gap(12).disabled(busy).children(|ui| {
-                    rebuild |= ui
-                        .checkbox(&mut self.options.include_source_file, "附加来源文件列")
-                        .changed();
-                    rebuild |= ui
-                        .checkbox(&mut self.options.include_source_sheet, "附加来源工作表列")
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.options.deduplicate, "整行去重")
-                        .changed();
-                    ui.separator();
-                    ui.heading("按字段筛选");
-                    let (columns, missing) =
-                        filter_column_choices(&self.headers, &mut self.options.filter_column);
-                    changed |= ui
-                        .select(&mut self.options.filter_column, &columns)
-                        .aria_label("筛选字段")
-                        .w_fill()
-                        .changed();
-                    if missing && ui.button("清除缺失字段").outline().small().clicked() {
-                        self.options.filter_column.clear();
-                        changed = true;
-                    }
-                    changed |= ui
-                        .text_input(&mut self.options.filter_text)
-                        .placeholder("输入要匹配的文本")
-                        .aria_label("筛选文本")
-                        .w_fill()
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.options.filter_exclude, "排除匹配行")
-                        .changed();
-                });
-            });
-        if rebuild {
-            self.refresh_plan();
-        } else if changed {
-            self.invalidate_results();
-        }
-    }
-
-    fn order_sheet(&mut self, ui: &mut Ui<'_>, busy: bool) {
-        ui.sheet("output-order")
-            .side(Side::Right)
-            .size(445)
-            .title("输出列顺序")
-            .children(|ui| {
-                self.output_order(ui, busy);
-            });
-    }
-
-    fn output_order(&mut self, ui: &mut Ui<'_>, busy: bool) {
-        if self.headers.is_empty() {
-            ui.text("没有公共字段可输出。").muted();
-            return;
-        }
+    fn output_order(&mut self, ui: &mut Ui<'_>, busy: bool, fixed_width: Option<f32>) {
         let mut move_to = None;
         let mut reset = false;
         let view = &mut self.mapping_view;
         let len = self.headers.len();
         view.order_selected = view.order_selected.filter(|index| *index < len);
         let columns = [
-            TableColumn::new("顺序").w(62),
-            TableColumn::new("字段").w_fill(),
+            TableColumn::new("#").w(38),
+            TableColumn::new("输出列").w_fill(),
         ];
         let style = ui.theme();
-        ui.column()
-            .fill()
+        let container = match fixed_width {
+            Some(width) => ui.column().w(width).h_fill(),
+            None => ui.column().fill(),
+        };
+        container
             .gap(8)
             .p(12)
             .bg(style.surface)
             .bordered()
             .rounded_lg()
             .children(|ui| {
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.text(format_args!("{len} 个输出字段")).font_semibold();
+                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                    ui.text(format_args!("输出列 ({len})"))
+                        .text_sm()
+                        .font_semibold();
                     ui.spacer();
                     if let Some(index) = view.order_selected {
                         if ui
                             .button("上移")
+                            .icon(IconName::ArrowUp)
+                            .icon_only()
                             .outline()
                             .small()
+                            .tooltip("上移此列")
                             .disabled(busy || index == 0)
                             .clicked()
                         {
@@ -636,8 +687,11 @@ impl SheetForge {
                         }
                         if ui
                             .button("下移")
+                            .icon(IconName::ArrowDown)
+                            .icon_only()
                             .outline()
                             .small()
+                            .tooltip("下移此列")
                             .disabled(busy || index + 1 >= len)
                             .clicked()
                         {
@@ -645,19 +699,26 @@ impl SheetForge {
                         }
                     }
                     reset = ui
-                        .button("恢复默认")
+                        .button("重置")
                         .ghost()
                         .small()
+                        .tooltip("恢复默认列顺序")
                         .disabled(busy || self.options.output_order.is_empty())
                         .clicked();
                 });
-                ui.table(&columns, self.headers.len())
-                    .h_fill()
-                    .selected(&mut view.order_selected)
-                    .show(|row, index| {
-                        row.text(index + 1).mono().muted();
-                        row.text(&self.headers[index]).tooltip(&self.headers[index]);
+                if self.headers.is_empty() {
+                    ui.column().fill().center().children(|ui| {
+                        ui.text("暂无可输出列").text_sm().muted();
                     });
+                } else {
+                    ui.table(&columns, self.headers.len())
+                        .h_fill()
+                        .selected(&mut view.order_selected)
+                        .show(|row, index| {
+                            row.text(index + 1).mono().muted();
+                            row.text(&self.headers[index]).tooltip(&self.headers[index]);
+                        });
+                }
             });
         if let Some((from, to)) = move_to {
             self.options.output_order = self.headers.clone();
@@ -720,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn cleaning_sheet_renders_single_filter_select_when_column_is_missing() {
+    fn rules_strip_renders_single_inline_filter_select_when_column_is_missing() {
         use cpui::{accesskit::Role, App, Context, Offscreen, Theme};
 
         let app = SheetForge {
@@ -732,23 +793,17 @@ mod tests {
             ..SheetForge::default()
         };
 
-        struct SheetHost(SheetForge);
-        impl App for SheetHost {
+        struct Host(SheetForge);
+        impl App for Host {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                ui.open_dialog("cleaning");
-                self.0.cleaning_sheet(ui, false);
+                self.0.rules_strip(ui, false);
             }
         }
 
-        let mut host = SheetHost(app);
-        let mut target = Offscreen::new(640.0, 480.0, 1.0).unwrap();
+        let mut host = Host(app);
+        let mut target = Offscreen::new(960.0, 240.0, 1.0).unwrap();
         let mut context = Context::new(Theme::light());
-        let mut now = std::time::Instant::now();
-        for _ in 0..8 {
-            now += std::time::Duration::from_millis(50);
-            context.input.time = Some(now);
-            context.frame(&mut target, &mut host);
-        }
+        context.frame(&mut target, &mut host);
         let selects: Vec<_> = context
             .accessibility()
             .nodes

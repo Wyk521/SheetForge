@@ -1,8 +1,8 @@
-use super::{jobs, Completed, Page, SheetForge, EXTENSIONS};
+use super::{format_count, jobs, Completed, DialogKind, Page, SheetForge, EXTENSIONS};
 use crate::{model::SourceTable, scan};
-use cpui::{FileDialog, IconName, Side, TableColumn, Ui};
+use cpui::{IconName, Key, Side, TableColumn, Ui};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -44,10 +44,7 @@ pub(super) struct SourceView {
     rows: Vec<SourceRow>,
     collapsed: HashSet<PathBuf>,
     query: String,
-    header_index: usize,
-    header_start: usize,
-    header_count: usize,
-    apply_to_group: bool,
+    header_drafts: HashMap<usize, (usize, usize)>,
     removal: Option<Removal>,
     preview_grid: PreviewGridState,
 }
@@ -78,14 +75,21 @@ impl SourceView {
                 .cmp(&b.path.to_string_lossy().to_lowercase())
                 .then_with(|| a.path.cmp(&b.path))
         });
+        self.header_drafts.retain(|&index, _| index < sources.len());
         self.filter(sources);
+    }
+
+    pub fn clear_header_drafts(&mut self) {
+        self.header_drafts.clear();
     }
 
     fn filter(&mut self, sources: &[SourceTable]) {
         let query = self.query.trim().to_lowercase();
         self.rows.clear();
         for (index, group) in self.groups.iter_mut().enumerate() {
-            let file_match = group.name.to_lowercase().contains(&query);
+            let file_match = query.is_empty()
+                || group.name.to_lowercase().contains(&query)
+                || group.path.to_string_lossy().to_lowercase().contains(&query);
             group.matching = group
                 .members
                 .iter()
@@ -119,41 +123,105 @@ impl SourceView {
 
 impl SheetForge {
     pub(super) fn sources_page(&mut self, ui: &mut Ui<'_>) {
-        let busy = self.job.is_some();
+        let busy = self.is_busy();
         let selected = self.sources.iter().filter(|table| table.enabled).count();
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.title("数据源");
-            ui.spacer();
-            if !self.sources.is_empty() {
+        let mut pick_folder = false;
+        let mut pick_files = false;
+        let mut open_recent_folder = None;
+        let mut open_recent_scheme = None;
+
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui
+                .button("选择文件夹")
+                .icon(IconName::FolderOpen)
+                .primary()
+                .disabled(busy)
+                .clicked()
+            {
+                pick_folder = true;
+            }
+            if ui
+                .button("选择多个文件")
+                .icon(IconName::Plus)
+                .outline()
+                .disabled(busy)
+                .clicked()
+            {
+                pick_files = true;
+            }
+            if !self.settings.recent_folders.is_empty() {
+                let mut chosen = String::new();
+                let options: Vec<(String, String)> =
+                    std::iter::once((String::new(), "最近文件夹…".to_owned()))
+                        .chain(
+                            self.settings
+                                .recent_folders
+                                .iter()
+                                .map(|path| (path.clone(), short_path(path))),
+                        )
+                        .collect();
                 if ui
-                    .button("添加文件夹")
-                    .icon(IconName::FolderPlus)
-                    .outline()
+                    .select(&mut chosen, &options)
+                    .aria_label("最近文件夹")
+                    .w(180)
                     .disabled(busy)
-                    .clicked()
+                    .changed()
+                    && !chosen.is_empty()
                 {
-                    self.choose_folder(ui);
-                }
-                if ui
-                    .button("添加文件")
-                    .icon(IconName::Plus)
-                    .primary()
-                    .disabled(busy)
-                    .clicked()
-                {
-                    self.choose_files(ui);
+                    open_recent_folder = Some(PathBuf::from(chosen));
                 }
             }
+            if !self.settings.recent_schemes.is_empty() {
+                let mut chosen = String::new();
+                let options: Vec<(String, String)> =
+                    std::iter::once((String::new(), "最近方案…".to_owned()))
+                        .chain(
+                            self.settings
+                                .recent_schemes
+                                .iter()
+                                .map(|path| (path.clone(), short_path(path))),
+                        )
+                        .collect();
+                if ui
+                    .select(&mut chosen, &options)
+                    .aria_label("最近方案")
+                    .w(170)
+                    .disabled(busy)
+                    .changed()
+                    && !chosen.is_empty()
+                {
+                    open_recent_scheme = Some(PathBuf::from(chosen));
+                }
+            }
+            ui.spacer();
+            if !self.sources.is_empty()
+                && ui
+                    .button("下一步：合并规则")
+                    .icon_end(IconName::ArrowRight)
+                    .outline()
+                    .small()
+                    .disabled(selected == 0)
+                    .clicked()
+            {
+                self.page = Page::Mapping;
+            }
         });
+
+        if pick_folder {
+            self.choose_folder(ui);
+        } else if pick_files {
+            self.choose_files(ui);
+        } else if let Some(path) = open_recent_folder {
+            self.scan(ui, vec![path]);
+        } else if let Some(path) = open_recent_scheme {
+            self.open_scheme(ui, path);
+        }
+
         if self.sources.is_empty() {
             self.empty_sources(ui, busy);
             return;
         }
-        ui.row().w_fill().gap(10).children(|ui| {
-            metric(ui, self.source_view.groups.len(), "文件");
-            metric(ui, selected, "已选数据表");
-            metric(ui, self.headers.len(), "输出字段");
-        });
+
         ui.column()
             .fill()
             .bg_surface()
@@ -163,27 +231,37 @@ impl SheetForge {
             .children(|ui| {
                 ui.row()
                     .w_fill()
-                    .h(52)
+                    .h(48)
                     .px(12)
                     .gap(8)
                     .items_center()
                     .children(|ui| {
                         if ui
                             .text_input(&mut self.source_view.query)
-                            .placeholder("搜索文件或工作表")
+                            .placeholder("搜索文件名、工作表或路径")
                             .icon(IconName::Search)
-                            .w(235)
+                            .w(260)
                             .changed()
                         {
                             self.source_view.filter(&self.sources);
                         }
-                        ui.spacer();
                         let filtered = !self.source_view.query.trim().is_empty();
                         let (mut matching, mut enabled) = (0, 0);
                         for index in self.source_view.matching() {
                             matching += 1;
                             enabled += usize::from(self.sources[index].enabled);
                         }
+                        ui.text(if filtered {
+                            format!("匹配 {matching} 张 · 已选 {enabled} 张")
+                        } else {
+                            format!(
+                                "共 {} 个文件 · {matching} 张表 · 已选 {enabled} 张",
+                                self.source_view.groups.len()
+                            )
+                        })
+                        .text_sm()
+                        .muted();
+                        ui.spacer();
                         if ui
                             .button(if filtered {
                                 "选中匹配项"
@@ -203,7 +281,7 @@ impl SheetForge {
                             .button(if filtered {
                                 "取消匹配项"
                             } else {
-                                "取消全选"
+                                "全不选"
                             })
                             .small()
                             .ghost()
@@ -223,33 +301,24 @@ impl SheetForge {
                     .w_fill()
                     .bg_muted()
                     .px(14)
-                    .h(31)
+                    .h(30)
                     .gap(8)
                     .items_center()
                     .children(|ui| {
                         ui.text("文件 / 工作表").font_semibold().text_sm().w_fill();
-                        ui.text("预计行数").muted().text_sm().w(90);
-                        ui.text("字段").muted().text_sm().w(50);
-                        ui.text("表头").muted().text_sm().w(80);
-                        ui.text("操作").muted().text_sm().w(170);
+                        ui.text("规模").muted().text_sm().w(120);
+                        ui.text("表头开始行").muted().text_sm().w(124);
+                        ui.text("占用行数").muted().text_sm().w(104);
+                        ui.text("操作").muted().text_sm().w(116);
                     });
                 self.source_list(ui, busy);
             });
-        ui.row().w_fill().justify_end().children(|ui| {
-            if ui
-                .button("设置合并规则")
-                .icon_end(IconName::ArrowRight)
-                .outline()
-                .disabled(selected == 0)
-                .clicked()
-            {
-                self.page = Page::Mapping;
-            }
-        });
     }
 
     fn empty_sources(&mut self, ui: &mut Ui<'_>, busy: bool) {
         let theme = ui.theme();
+        let mut pick_folder = false;
+        let mut pick_files = false;
         ui.column()
             .fill()
             .center()
@@ -267,55 +336,105 @@ impl SheetForge {
                     .children(|ui| {
                         ui.icon(IconName::Table).size(28).text_color(theme.accent);
                     });
-                ui.text("添加要合并的表格").text_size(25).font_bold();
-                ui.text("拖入文件或文件夹，也可以从本机选择。").muted();
+                ui.text("把要合并的表格拖到这里").text_size(24).font_bold();
+                ui.text("拖入文件夹或多个表格文件，导入后可直接在底栏点击「开始合并」。")
+                    .muted();
                 ui.row().gap(10).children(|ui| {
                     if ui
-                        .button("选择文件")
-                        .icon(IconName::Plus)
+                        .button("选择文件夹")
+                        .icon(IconName::FolderOpen)
                         .primary()
                         .disabled(busy)
                         .clicked()
                     {
-                        self.choose_files(ui);
+                        pick_folder = true;
                     }
                     if ui
-                        .button("选择文件夹")
-                        .icon(IconName::FolderOpen)
+                        .button("选择多个文件")
+                        .icon(IconName::Plus)
                         .outline()
                         .disabled(busy)
                         .clicked()
                     {
-                        self.choose_folder(ui);
+                        pick_files = true;
                     }
                 });
-                ui.text("XLSX / XLSM / XLS / XLSB / ODS / CSV / TSV")
+                ui.text("支持 XLSX / XLSM / XLS / XLSB / ODS / CSV / TSV · 全部本地处理不上传")
                     .text_sm()
                     .muted();
             });
+        if pick_folder {
+            self.choose_folder(ui);
+        } else if pick_files {
+            self.choose_files(ui);
+        }
     }
 
-    fn choose_files(&self, ui: &mut Ui<'_>) {
-        ui.show_file_dialog(
-            "files",
-            FileDialog::open_files()
-                .title("选择表格文件")
-                .filter("表格", EXTENSIONS),
-        );
+    fn choose_files(&mut self, ui: &Ui<'_>) {
+        self.open_picker(ui, DialogKind::OpenFiles, || {
+            jobs::open_files_dialog(EXTENSIONS)
+        });
     }
 
-    fn choose_folder(&self, ui: &mut Ui<'_>) {
-        ui.show_file_dialog(
-            "folder",
-            FileDialog::open_folder().title("选择表格所在的文件夹"),
+    fn choose_folder(&mut self, ui: &Ui<'_>) {
+        self.open_picker(ui, DialogKind::OpenFolder, jobs::open_folder_dialog);
+    }
+
+    fn reload_single_table(&mut self, ui: &mut Ui<'_>, index: usize, start: usize, count: usize) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(table) = self.sources.get(index).cloned() else {
+            return;
+        };
+        let label = format!("正在重读表头：{}", table.display_name());
+        self.start(ui, &label, move |_| {
+            Ok(Completed::Reload(scan::reload_tables(
+                vec![(index, table)],
+                start,
+                count,
+            )))
+        });
+    }
+
+    fn apply_group_header(&mut self, ui: &mut Ui<'_>, group_index: usize) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(group) = self.source_view.groups.get(group_index) else {
+            return;
+        };
+        let Some(&first_index) = group.members.first() else {
+            return;
+        };
+        let first = &self.sources[first_index];
+        let (start, count) = self
+            .source_view
+            .header_drafts
+            .get(&first_index)
+            .copied()
+            .unwrap_or((first.header_row, first.header_rows));
+        let tables: Vec<_> = group
+            .members
+            .iter()
+            .copied()
+            .map(|index| (index, self.sources[index].clone()))
+            .collect();
+        let label = format!(
+            "正在将「{}」统一为第 {start} 行起、占 {count} 行表头…",
+            group.name
         );
+        self.start(ui, &label, move |_| {
+            Ok(Completed::Reload(scan::reload_tables(tables, start, count)))
+        });
     }
 
     fn source_list(&mut self, ui: &mut Ui<'_>, busy: bool) {
         let theme = ui.theme();
         let mut changed = false;
         let mut collapse = None;
-        let mut header = None;
+        let mut unify_group = None;
+        let mut reload_table = None;
         let mut preview = None;
         let mut removal = None;
         if self.source_view.rows.is_empty() {
@@ -326,7 +445,7 @@ impl SheetForge {
         }
         ui.list(self.source_view.rows.len())
             .fill()
-            .row_height(38)
+            .row_height(42)
             .show(|ui, index| match self.source_view.rows[index] {
                 SourceRow::Group(group_index) => {
                     let group = &self.source_view.groups[group_index];
@@ -337,6 +456,10 @@ impl SheetForge {
                         .iter()
                         .filter(|&&member| self.sources[member].enabled)
                         .count();
+                    let first_header = group.members.first().map(|&idx| {
+                        let table = &self.sources[idx];
+                        (table.header_row, table.header_rows)
+                    });
                     ui.row()
                         .fill()
                         .px(14)
@@ -388,6 +511,26 @@ impl SheetForge {
                             ui.text(format_args!("{count} / {} 表", group.matching.len()))
                                 .text_sm()
                                 .muted();
+                            if group.members.len() > 1 {
+                                let tip = first_header.map_or_else(
+                                    || "将首张表的表头设置应用到整簿".into(),
+                                    |(row, rows)| {
+                                        format!(
+                                            "按首张表设置（第 {row} 行起，占 {rows} 行）统一整簿表头"
+                                        )
+                                    },
+                                );
+                                if ui
+                                    .button("统一表头")
+                                    .small()
+                                    .outline()
+                                    .tooltip(tip)
+                                    .disabled(busy)
+                                    .clicked()
+                                {
+                                    unify_group = Some(group_index);
+                                }
+                            }
                             if ui
                                 .button("移除整簿")
                                 .small()
@@ -401,6 +544,13 @@ impl SheetForge {
                 }
                 SourceRow::Table(table_index) => {
                     let table = &mut self.sources[table_index];
+                    let saved = (table.header_row, table.header_rows);
+                    let mut draft = self
+                        .source_view
+                        .header_drafts
+                        .get(&table_index)
+                        .copied()
+                        .unwrap_or(saved);
                     let background = if index % 2 == 0 {
                         theme.surface
                     } else {
@@ -409,7 +559,7 @@ impl SheetForge {
                     ui.row()
                         .fill()
                         .px(14)
-                        .pl(44)
+                        .pl(40)
                         .gap(8)
                         .items_center()
                         .bg(background)
@@ -421,23 +571,71 @@ impl SheetForge {
                                 .tooltip("纳入合并")
                                 .disabled(busy)
                                 .changed();
-                            ui.text(&table.sheet_name)
-                                .w_fill()
-                                .truncate()
-                                .tooltip(&table.sheet_name);
-                            ui.text(table.estimated_rows).mono().w(90);
-                            ui.text(table.headers.len()).mono().w(50);
-                            ui.text(format_args!("{} + {}", table.header_row, table.header_rows))
-                                .mono()
-                                .w(80)
-                                .tooltip(format_args!(
-                                    "表头从第 {} 行开始，占 {} 行",
-                                    table.header_row, table.header_rows
-                                ));
-                            ui.row().w(170).gap(4).children(|ui| {
-                                if ui.button("表头").small().ghost().disabled(busy).clicked() {
-                                    header = Some(table_index);
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.text(&table.sheet_name)
+                                    .w_fill()
+                                    .truncate()
+                                    .tooltip(&table.sheet_name);
+                                if table.suggested_header_row > 0
+                                    && (table.suggested_header_row != table.header_row
+                                        || table.header_rows != 1)
+                                    && ui
+                                        .button(format_args!("用第{}行", table.suggested_header_row))
+                                        .small()
+                                        .ghost()
+                                        .tooltip(format_args!(
+                                            "采用系统建议的表头行（第 {} 行）",
+                                            table.suggested_header_row
+                                        ))
+                                        .disabled(busy)
+                                        .clicked()
+                                {
+                                    reload_table = Some((table_index, table.suggested_header_row, 1));
                                 }
+                            });
+                            ui.text(format_args!(
+                                "{}行 · {}列",
+                                format_count(table.estimated_rows),
+                                table.headers.len()
+                            ))
+                            .text_sm()
+                            .mono()
+                            .muted()
+                            .w(120);
+                            let row_resp = ui
+                                .number_input(&mut draft.0, 1..=100_000)
+                                .small()
+                                .w(54)
+                                .aria_label(format_args!("{source_name} 表头开始行"))
+                                .tooltip("表头起始行（点 +/- 或按回车生效）")
+                                .disabled(busy)
+                                .response();
+                            let count_resp = ui
+                                .number_input(&mut draft.1, 1..=3)
+                                .small()
+                                .w(36)
+                                .aria_label(format_args!("{source_name} 表头占用行数"))
+                                .tooltip("表头占用行数（1-3 行）")
+                                .disabled(busy)
+                                .response();
+                            let any_focused = row_resp.focused() || count_resp.focused();
+                            let enter_pressed = (row_resp.focused()
+                                && ui.key_pressed_on(&row_resp, Key::Enter))
+                                || (count_resp.focused()
+                                    && ui.key_pressed_on(&count_resp, Key::Enter));
+                            if draft != saved {
+                                if !any_focused || enter_pressed {
+                                    self.source_view.header_drafts.remove(&table_index);
+                                    if reload_table.is_none() {
+                                        reload_table = Some((table_index, draft.0, draft.1));
+                                    }
+                                } else {
+                                    self.source_view.header_drafts.insert(table_index, draft);
+                                }
+                            } else {
+                                self.source_view.header_drafts.remove(&table_index);
+                            }
+                            ui.row().w(116).gap(4).children(|ui| {
                                 if ui.button("预览").small().outline().disabled(busy).clicked() {
                                     preview = Some(table_index);
                                 }
@@ -458,13 +656,10 @@ impl SheetForge {
         if changed {
             self.refresh_plan();
         }
-        if let Some(index) = header {
-            let table = &self.sources[index];
-            self.source_view.header_index = index;
-            self.source_view.header_start = table.header_row;
-            self.source_view.header_count = table.header_rows;
-            self.source_view.apply_to_group = false;
-            ui.open_dialog("header");
+        if let Some(group_index) = unify_group {
+            self.apply_group_header(ui, group_index);
+        } else if let Some((index, start, count)) = reload_table {
+            self.reload_single_table(ui, index, start, count);
         }
         if let Some(index) = preview {
             self.show_source_preview(ui, index, false);
@@ -510,6 +705,7 @@ impl SheetForge {
             self.source_preview = None;
             self.source_preview_index = None;
             self.mapping_view.clear_selection();
+            self.source_view.clear_header_drafts();
             self.source_view.rebuild(&self.sources);
             self.refresh_plan();
             self.status = format!("已移除 {} 张表", old_count - self.sources.len());
@@ -521,7 +717,7 @@ impl SheetForge {
     }
 
     pub(super) fn show_source_preview(&mut self, ui: &mut Ui<'_>, index: usize, refresh: bool) {
-        if self.job.is_some() {
+        if self.is_busy() {
             return;
         }
         let table = self.sources[index].clone();
@@ -536,67 +732,8 @@ impl SheetForge {
 
     pub(super) fn source_dialogs(&mut self, ui: &mut Ui<'_>) {
         self.remove_source_dialog(ui);
-        let view = &mut self.source_view;
-        if let Some(table) = self.sources.get(view.header_index) {
-            let same_file_count = self
-                .sources
-                .iter()
-                .filter(|source| source.path == table.path)
-                .count();
-            if same_file_count <= 1 {
-                view.apply_to_group = false;
-            }
-            if ui.dialog("header").title("设置表头").children(|ui| {
-                ui.text(table.display_name()).muted().truncate();
-                ui.row().gap(12).children(|ui| {
-                    ui.column().gap(5).children(|ui| {
-                        ui.text("开始行").text_sm().muted();
-                        ui.number_input(&mut view.header_start, 1..=usize::MAX)
-                            .w(130);
-                    });
-                    ui.column().gap(5).children(|ui| {
-                        ui.text("占用行数").text_sm().muted();
-                        ui.number_input(&mut view.header_count, 1..=3).w(130);
-                    });
-                });
-                if table.suggested_header_row > 0
-                    && ui
-                        .button(format_args!("采用建议行 {}", table.suggested_header_row))
-                        .ghost()
-                        .small()
-                        .clicked()
-                {
-                    view.header_start = table.suggested_header_row;
-                    view.header_count = 1;
-                }
-                if same_file_count > 1 {
-                    ui.checkbox(&mut view.apply_to_group, "同时应用到同一文件中的其他工作表");
-                }
-                ui.row()
-                    .w_fill()
-                    .justify_end()
-                    .children(|ui| ui.button("重读表头").primary().clicked())
-            }) == Some(true)
-            {
-                ui.close_dialog("header");
-                let start = view.header_start;
-                let count = view.header_count;
-                let tables = self
-                    .sources
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, source)| {
-                        *index == view.header_index
-                            || (view.apply_to_group && source.path == table.path)
-                    })
-                    .map(|(index, table)| (index, table.clone()))
-                    .collect();
-                self.start(ui, "正在重读表头…", move |_| {
-                    Ok(Completed::Reload(scan::reload_tables(tables, start, count)))
-                });
-            }
-        }
         if let Some(index) = self.source_preview_index {
+            let busy = self.is_busy();
             let table = &self.sources[index];
             let mut refresh = false;
             ui.sheet("source-preview")
@@ -613,7 +750,7 @@ impl SheetForge {
                             .button("重新读取")
                             .icon(IconName::Refresh)
                             .outline()
-                            .disabled(self.job.is_some())
+                            .disabled(busy)
                             .clicked();
                         if ui.button("关闭").ghost().clicked() {
                             ui.close_dialog("source-preview");
@@ -641,19 +778,18 @@ impl SheetForge {
     }
 }
 
-fn metric(ui: &mut Ui<'_>, value: usize, label: &str) {
-    ui.column()
-        .w_fill()
-        .gap(2)
-        .px(15)
-        .py(10)
-        .bg_surface()
-        .bordered()
-        .rounded_lg()
-        .children(|ui| {
-            ui.text(value).text_size(21).font_bold();
-            ui.text(label).text_sm().muted();
-        });
+fn short_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let leaf = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(path);
+    if leaf == trimmed {
+        leaf.to_owned()
+    } else {
+        format!("{leaf} ({trimmed})")
+    }
 }
 
 pub(super) fn preview_grid(

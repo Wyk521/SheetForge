@@ -1,4 +1,5 @@
 use super::{
+    format_count,
     jobs::{self, Completed, Destination, Job, Output},
     merge_warnings,
     workspace::{self, Change},
@@ -260,6 +261,38 @@ fn close_requested_blocks_write_and_export_jobs() {
 
     app.job_kind = JobKind::Idle;
     assert!(app.close_requested(window));
+}
+
+#[test]
+fn flat_shell_exposes_primary_workflow_and_bottom_merge_bar_immediately() {
+    use cpui::{Context, Offscreen, Theme};
+
+    let mut app = SheetForge::default();
+    let mut target = Offscreen::new(1260.0, 820.0, 1.0).unwrap();
+    let mut context = Context::new(Theme::light());
+    context.frame(&mut target, &mut app);
+    let labels: Vec<String> = context
+        .accessibility()
+        .nodes
+        .into_iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect();
+    for expected in [
+        "01 数据源",
+        "02 合并规则",
+        "03 输出预览",
+        "数据库连接",
+        "开始合并",
+        "选择文件夹",
+    ] {
+        assert!(
+            labels.iter().any(|label| label.contains(expected)),
+            "missing flat UI control {expected:?} in {labels:?}"
+        );
+    }
+    assert_eq!(format_count(0), "0");
+    assert_eq!(format_count(12_400), "12,400");
+    assert_eq!(format_count(1_048_575), "1,048,575");
 }
 
 fn wait(job: Job<Completed>) -> anyhow::Result<Completed> {

@@ -17,6 +17,105 @@ use std::{
     },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DialogKind {
+    OpenFiles,
+    OpenFolder,
+    OpenScheme,
+    SaveScheme,
+    SaveExcel,
+    SaveReport,
+}
+
+pub(super) struct FilePicker {
+    pub kind: DialogKind,
+    receiver: mpsc::Receiver<Option<Vec<PathBuf>>>,
+}
+
+impl FilePicker {
+    pub fn start(
+        kind: DialogKind,
+        waker: Waker,
+        pick: impl FnOnce() -> Option<Vec<PathBuf>> + Send + 'static,
+    ) -> Self {
+        let (tx, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(pick))
+                .ok()
+                .flatten();
+            let _ = tx.send(result);
+            waker.wake();
+        });
+        Self { kind, receiver }
+    }
+
+    pub fn take_result(&self) -> Option<Option<Vec<PathBuf>>> {
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+        }
+    }
+}
+
+pub(super) fn open_files_dialog(extensions: &'static [&'static str]) -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .set_title("选择表格文件")
+        .add_filter("表格", extensions)
+        .pick_files()
+}
+
+pub(super) fn open_folder_dialog() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .set_title("选择表格所在的文件夹")
+        .pick_folder()
+        .map(|path| vec![path])
+}
+
+pub(super) fn open_scheme_dialog() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .set_title("打开合并方案")
+        .add_filter("合并方案", &["json"])
+        .pick_file()
+        .map(|path| vec![path])
+}
+
+pub(super) fn save_scheme_dialog() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .set_title("保存合并方案")
+        .set_file_name("合并方案.json")
+        .add_filter("合并方案", &["json"])
+        .save_file()
+        .map(|path| vec![path])
+}
+
+pub(super) fn save_excel_dialog(current: Option<PathBuf>) -> Option<Vec<PathBuf>> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("保存合并后的 Excel 文件")
+        .set_file_name("合并结果.xlsx")
+        .add_filter("Excel 文件", &["xlsx"]);
+    if let Some(path) = current {
+        if let Some(directory) = path.parent().filter(|dir| dir.is_dir()) {
+            dialog = dialog.set_directory(directory);
+        }
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            if !name.is_empty() {
+                dialog = dialog.set_file_name(name);
+            }
+        }
+    }
+    dialog.save_file().map(|path| vec![path])
+}
+
+pub(super) fn save_report_dialog() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .set_title("导出检查报告")
+        .set_file_name("合并检查报告.txt")
+        .add_filter("文本报告", &["txt"])
+        .save_file()
+        .map(|path| vec![path])
+}
+
 pub(super) struct Progress {
     pub fraction: f32,
     pub label: String,

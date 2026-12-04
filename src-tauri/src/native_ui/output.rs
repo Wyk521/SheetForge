@@ -1,7 +1,7 @@
 use super::{
     jobs,
     sources::{preview_grid, PreviewGridState},
-    Completed, Destination, SheetForge,
+    Completed, Destination, DialogKind, Page, SheetForge,
 };
 use crate::{
     database::{self, DatabaseImportRequest, DatabaseProfilesDto},
@@ -9,17 +9,17 @@ use crate::{
     pg_import::config::ConnectionProfile,
 };
 use anyhow::{bail, Result};
-use cpui::{FileDialog, IconName, Side, TableColumn, Ui};
+use cpui::{ButtonVariant, IconName, Side, Ui};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
 const STRATEGIES: [(&str, &str); 4] = [
-    ("abort", "目标存在时中止"),
-    ("append", "追加"),
+    ("abort", "目标存在时中止（最安全）"),
+    ("append", "追加数据"),
     ("truncate", "清空后导入"),
-    ("replace", "重建目标表"),
+    ("replace", "删除并重建目标表"),
 ];
 const SSL: [(&str, &str); 6] = [
     ("prefer", "prefer"),
@@ -44,12 +44,14 @@ struct ProfileEditor {
 pub(super) struct OutputView {
     pub postgres: bool,
     pub path: Option<PathBuf>,
+    pub path_text: String,
     pub show_checks: bool,
     pub pending_report: Option<String>,
     preview_group: usize,
     preview_group_options: Vec<(usize, String)>,
     preview_grid: PreviewGridState,
-    selected_issue: Option<usize>,
+    preview_auto_attempted: bool,
+    check_auto_attempted: bool,
     profiles: BTreeMap<String, ConnectionProfile>,
     profiles_path: String,
     profiles_loaded: bool,
@@ -72,12 +74,14 @@ impl Default for OutputView {
         Self {
             postgres: false,
             path: None,
+            path_text: String::new(),
             show_checks: false,
             pending_report: None,
             preview_group: 0,
             preview_group_options: Vec::new(),
             preview_grid: PreviewGridState::default(),
-            selected_issue: None,
+            preview_auto_attempted: false,
+            check_auto_attempted: false,
             profiles: BTreeMap::new(),
             profiles_path: String::new(),
             profiles_loaded: false,
@@ -98,12 +102,31 @@ impl Default for OutputView {
 }
 
 impl OutputView {
-    pub fn select_first_issue(&mut self) {
-        self.selected_issue = Some(0);
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.path_text = path
+            .as_ref()
+            .map_or_else(String::new, |path| path.display().to_string());
+        self.path = path;
+    }
+
+    pub fn sync_path_from_text(&mut self) {
+        let trimmed = self.path_text.trim();
+        self.path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    }
+
+    pub fn mark_preview_attempted(&mut self) {
+        self.preview_auto_attempted = true;
+    }
+
+    pub fn mark_check_attempted(&mut self) {
+        self.check_auto_attempted = true;
+    }
+
+    pub fn reset_check_attempt(&mut self) {
+        self.check_auto_attempted = false;
     }
 
     pub fn set_preview(&mut self, preview: &inspect::MergedPreview) {
-        self.show_checks = false;
         self.preview_group = 0;
         self.preview_grid.reset();
         self.preview_group_options = preview
@@ -123,17 +146,48 @@ impl OutputView {
         self.preview_group = 0;
         self.preview_group_options.clear();
         self.preview_grid.reset();
+        self.preview_auto_attempted = false;
+        self.check_auto_attempted = false;
     }
 
     pub fn reset_workspace(&mut self, default_path: Option<PathBuf>) {
-        self.path = default_path;
+        self.set_path(default_path);
         self.show_checks = false;
         self.pending_report = None;
-        self.preview_group = 0;
-        self.preview_group_options.clear();
-        self.preview_grid.reset();
-        self.selected_issue = None;
+        self.clear_preview();
         self.overwrite_path = None;
+    }
+
+    pub fn database_ready(&self) -> bool {
+        self.profiles.contains_key(&self.profile_name)
+            && !self.schema.trim().is_empty()
+            && !self.table.trim().is_empty()
+    }
+
+    pub fn database_summary(&self) -> String {
+        let Some(profile) = self.profiles.get(&self.profile_name) else {
+            return "尚未选择 PostgreSQL 连接，请点击右侧「配置导入目标…」".into();
+        };
+        let schema = if self.schema.trim().is_empty() {
+            "—"
+        } else {
+            self.schema.trim()
+        };
+        let table = if self.table.trim().is_empty() {
+            "请填写目标表"
+        } else {
+            self.table.trim()
+        };
+        let mode = match self.strategy {
+            "append" => " · 追加",
+            "truncate" => " · 清空后导入",
+            "replace" => " · 重建表",
+            _ => "",
+        };
+        format!(
+            "{} ({}@{}:{}/{}) → {schema}.{table}{mode}",
+            self.profile_name, profile.user, profile.host, profile.port, profile.database
+        )
     }
 
     pub fn profiles_updated(
@@ -171,10 +225,10 @@ impl OutputView {
     fn request(&self) -> Result<Destination> {
         if self.postgres {
             let Some(profile) = self.profiles.get(&self.profile_name) else {
-                bail!("请先选择 PostgreSQL 连接");
+                bail!("请先点击底栏「配置导入目标…」选择 PostgreSQL 连接");
             };
             if self.schema.trim().is_empty() || self.table.trim().is_empty() {
-                bail!("请填写 schema 和目标表名");
+                bail!("请先点击底栏「配置导入目标…」填写 Schema 和目标表名");
             }
             Ok(Destination::Postgres {
                 request: Box::new(DatabaseImportRequest {
@@ -192,11 +246,16 @@ impl OutputView {
                 profile: profile.clone(),
             })
         } else {
-            let Some(path) = &self.path else {
-                bail!("请选择 Excel 输出位置")
-            };
+            let trimmed = self.path_text.trim();
+            if trimmed.is_empty() {
+                bail!("请先在底栏选择或输入 Excel 输出路径");
+            }
+            let mut path = PathBuf::from(trimmed);
+            if path.extension().is_none() {
+                path.set_extension("xlsx");
+            }
             Ok(Destination::Excel {
-                path: path.clone(),
+                path,
                 overwrite: false,
             })
         }
@@ -205,49 +264,34 @@ impl OutputView {
 
 impl SheetForge {
     pub(super) fn output_page(&mut self, ui: &mut Ui<'_>) {
-        let busy = self.job.is_some();
+        let busy = self.is_busy();
         let selected = self.sources.iter().filter(|table| table.enabled).count();
         let output_ready = selected > 0 && !self.headers.is_empty();
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.title("预览与输出");
-            ui.spacer();
-            if ui
-                .button("生成样本")
-                .icon(IconName::Eye)
-                .outline()
-                .disabled(busy || !output_ready)
-                .clicked()
-            {
-                let tables = self.sources.clone();
-                let options = self.options.clone();
-                self.start(ui, "正在生成合并样本…", move |_| {
-                    Ok(Completed::Preview(inspect::preview_merged(
-                        &tables, &options, 5,
-                    )?))
-                });
-            }
-            if ui
-                .button("合并前检查")
-                .icon(IconName::List)
-                .outline()
-                .disabled(busy || selected == 0)
-                .clicked()
-            {
-                self.check(ui, None);
-            }
-        });
-        ui.row().fill().gap(13).children(|ui| {
-            ui.column().fill().gap(8).children(|ui| self.results(ui));
-            ui.scroll().w(283).h_fill().children(|ui| {
-                self.destination_panel(ui, busy, output_ready);
-            });
-        });
-    }
 
-    fn results(&mut self, ui: &mut Ui<'_>) {
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
+        if !busy
+            && !self.output_view.show_checks
+            && output_ready
+            && self.preview.is_none()
+            && !self.output_view.preview_auto_attempted
+        {
+            self.request_merged_preview(ui);
+        } else if !busy
+            && self.output_view.show_checks
+            && selected > 0
+            && self.issues.is_none()
+            && !self.output_view.check_auto_attempted
+        {
+            self.check(ui, None);
+        }
+
+        let mut refresh_preview = false;
+        let mut run_check = false;
+        let mut export_report = false;
+
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
             if ui
-                .button("合并样本")
+                .button("合并结果预览")
+                .icon(IconName::Eye)
                 .variant(tab(!self.output_view.show_checks))
                 .small()
                 .clicked()
@@ -260,29 +304,79 @@ impl SheetForge {
                     .filter(|issue| issue.level == IssueLevel::Error)
                     .count()
             });
-            let check = if errors == 0 {
-                "检查报告".into()
+            let check_label = if errors == 0 {
+                "合并前检查报告".into()
             } else {
-                format!("检查报告 · {errors} 项阻断")
+                format!("合并前检查报告 · {errors} 项阻断")
             };
             if ui
-                .button(check)
+                .button(check_label)
+                .icon(IconName::List)
                 .variant(tab(self.output_view.show_checks))
                 .small()
                 .clicked()
             {
                 self.output_view.show_checks = true;
             }
+            ui.spacer();
+            if !self.output_view.show_checks {
+                if ui
+                    .button("刷新预览")
+                    .icon(IconName::Refresh)
+                    .outline()
+                    .small()
+                    .disabled(busy || !output_ready)
+                    .clicked()
+                {
+                    refresh_preview = true;
+                }
+            } else {
+                if ui
+                    .button("重新检查")
+                    .icon(IconName::Refresh)
+                    .outline()
+                    .small()
+                    .disabled(busy || selected == 0)
+                    .clicked()
+                {
+                    run_check = true;
+                }
+                if ui
+                    .button("导出报告")
+                    .outline()
+                    .small()
+                    .disabled(busy || (self.issues.is_none() && self.warnings.is_empty()))
+                    .clicked()
+                {
+                    export_report = true;
+                }
+            }
         });
+
+        if refresh_preview {
+            self.request_merged_preview(ui);
+        } else if run_check {
+            self.check(ui, None);
+        } else if export_report {
+            self.export_check_report(ui);
+        }
+
         ui.column()
             .fill()
             .p(14)
-            .gap(8)
+            .gap(10)
             .bg_surface()
             .bordered()
             .rounded_lg()
             .children(|ui| {
-                if self.output_view.show_checks {
+                if selected == 0 {
+                    ui.column().fill().center().gap(9).children(|ui| {
+                        ui.heading("请先在「01 数据源」添加并勾选工作表");
+                        if ui.button("前往数据源").outline().clicked() {
+                            self.page = Page::Sources;
+                        }
+                    });
+                } else if self.output_view.show_checks {
                     self.show_issues(ui);
                 } else if let Some(preview) = &self.preview {
                     if preview.groups.is_empty() {
@@ -293,16 +387,21 @@ impl SheetForge {
                                 .muted();
                         });
                     } else {
-                        if ui
-                            .select(
-                                &mut self.output_view.preview_group,
-                                &self.output_view.preview_group_options,
-                            )
-                            .w_fill()
-                            .changed()
-                        {
-                            self.output_view.preview_grid.reset();
-                        }
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("查看来源（每表前 5 行）").text_sm().muted();
+                            if ui
+                                .select(
+                                    &mut self.output_view.preview_group,
+                                    &self.output_view.preview_group_options,
+                                )
+                                .aria_label("预览来源表")
+                                .small()
+                                .w_fill()
+                                .changed()
+                            {
+                                self.output_view.preview_grid.reset();
+                            }
+                        });
                         if let Some(group) = preview.groups.get(self.output_view.preview_group) {
                             let grid_state = &mut self.output_view.preview_grid;
                             ui.key(group.source_index, |ui| {
@@ -310,12 +409,17 @@ impl SheetForge {
                             });
                         }
                     }
+                } else if self.job.is_some() {
+                    ui.column().fill().center().gap(8).children(|ui| {
+                        ui.spinner().size(22);
+                        ui.text("正在生成合并样本…").muted();
+                    });
                 } else {
                     ui.column().fill().center().gap(8).children(|ui| {
                         let accent = ui.theme().accent;
                         ui.icon(IconName::Table).size(25).text_color(accent);
-                        ui.heading("合并样本");
-                        ui.text("生成样本后，可查看每个来源的前 5 行输出。")
+                        ui.heading("暂无合并样本");
+                        ui.text("请确认至少有一列启用的输出字段，或点击右上角「刷新预览」。")
                             .text_sm()
                             .muted();
                     });
@@ -323,214 +427,122 @@ impl SheetForge {
             });
     }
 
+    fn export_check_report(&mut self, ui: &mut Ui<'_>) {
+        let checks = self.issues.as_deref().unwrap_or_default();
+        let mut entries = checks
+            .iter()
+            .map(|issue| {
+                format!(
+                    "[{}] {}\n{}",
+                    issue_level(issue.level),
+                    issue.title,
+                    issue.detail
+                )
+            })
+            .collect::<Vec<_>>();
+        entries.extend(
+            self.warnings
+                .iter()
+                .map(|warning| format!("[警告] 读取提示\n{warning}")),
+        );
+        if entries.is_empty() {
+            entries.push("检查通过".into());
+        }
+        self.output_view.pending_report = Some(entries.join("\n\n"));
+        self.open_picker(ui, DialogKind::SaveReport, jobs::save_report_dialog);
+    }
+
     fn show_issues(&mut self, ui: &mut Ui<'_>) {
-        let checked = self.issues.is_some();
-        if !checked && self.warnings.is_empty() {
-            ui.text("运行合并前检查，查看字段差异与输出限制。").muted();
+        if self.issues.is_none() && self.warnings.is_empty() {
+            if self.job.is_some() {
+                ui.column().fill().center().gap(8).children(|ui| {
+                    ui.spinner().size(22);
+                    ui.text("正在执行合并前检查…").muted();
+                });
+            } else {
+                ui.column().fill().center().gap(6).children(|ui| {
+                    ui.text("点击右上角「重新检查」，查看字段差异与输出限制。")
+                        .muted();
+                });
+            }
             return;
         }
         let checks = self.issues.as_deref().unwrap_or_default();
         let total = checks.len() + self.warnings.len();
-        ui.row().w_fill().justify_end().children(|ui| {
-            if ui
-                .button("导出报告")
-                .outline()
-                .small()
-                .disabled(self.job.is_some())
-                .clicked()
-            {
-                let mut entries = checks
-                    .iter()
-                    .map(|issue| {
-                        format!(
-                            "[{}] {}\n{}",
-                            issue_level(issue.level),
-                            issue.title,
-                            issue.detail
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                entries.extend(
-                    self.warnings
-                        .iter()
-                        .map(|warning| format!("[警告] 读取提示\n{warning}")),
-                );
-                if entries.is_empty() {
-                    entries.push("检查通过".into());
-                }
-                self.output_view.pending_report = Some(entries.join("\n\n"));
-                ui.show_file_dialog(
-                    "save-report",
-                    FileDialog::save_file()
-                        .title("导出检查报告")
-                        .file_name("合并检查报告.txt")
-                        .filter("文本报告", &["txt"]),
-                );
-            }
-        });
         if total == 0 {
-            ui.heading("检查通过");
+            ui.column().fill().center().gap(6).children(|ui| {
+                let accent = ui.theme().accent;
+                ui.icon(IconName::Check).size(26).text_color(accent);
+                ui.heading("检查通过，未发现问题");
+                ui.text("可以直接点击底栏「开始合并」或「导入数据库」。")
+                    .text_sm()
+                    .muted();
+            });
             return;
         }
-        let columns = [
-            TableColumn::new("级别").w(68),
-            TableColumn::new("检查项").w_fill(),
-        ];
-        ui.table(&columns, total)
-            .h_fill()
-            .selected(&mut self.output_view.selected_issue)
-            .show(|row, index| {
-                if let Some(issue) = checks.get(index) {
-                    row.text(issue_level(issue.level));
-                    row.text(&issue.title).tooltip(&issue.detail);
-                } else {
-                    row.text("警告");
-                    row.text("读取提示")
-                        .tooltip(&self.warnings[index - checks.len()]);
-                }
-            });
-        let detail = self.output_view.selected_issue.and_then(|index| {
-            checks
-                .get(index)
-                .map(|issue| &issue.detail)
-                .or_else(|| self.warnings.get(index.saturating_sub(checks.len())))
-        });
-        if let Some(detail) = detail {
-            ui.scroll().w_fill().max_h(130).children(|ui| {
-                ui.text(detail).w_fill().selectable();
-            });
-        }
-    }
+        let errors = checks
+            .iter()
+            .filter(|issue| issue.level == IssueLevel::Error)
+            .count();
+        let warnings = checks
+            .iter()
+            .filter(|issue| issue.level == IssueLevel::Warning)
+            .count()
+            + self.warnings.len();
+        let infos = checks
+            .iter()
+            .filter(|issue| issue.level == IssueLevel::Info)
+            .count();
+        ui.text(format_args!(
+            "共 {total} 条检查记录：{errors} 项阻断 · {warnings} 项警告 · {infos} 项提示"
+        ))
+        .text_sm()
+        .muted();
 
-    fn destination_panel(&mut self, ui: &mut Ui<'_>, busy: bool, ready: bool) {
-        ui.column()
-            .w_fill()
-            .gap(9)
-            .p(12)
-            .bg_surface()
-            .bordered()
-            .rounded_lg()
-            .disabled(busy)
-            .children(|ui| {
-                ui.heading("输出目标");
-                if ui
-                    .select(
-                        &mut self.output_view.postgres,
-                        &[(false, "Excel 文件"), (true, "PostgreSQL")],
-                    )
-                    .w_fill()
-                    .changed()
-                {
-                    self.issues = None;
-                }
-                if self.output_view.postgres {
-                    self.database_target(ui);
-                } else {
-                    ui.text("保存位置").text_sm().muted();
-                    let path = self.output_view.path.as_ref().map_or_else(
-                        || "请选择输出文件".into(),
-                        |path| path.display().to_string(),
+        let theme = ui.theme();
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().gap(8).children(|ui| {
+                for issue in checks {
+                    let badge_color = match issue.level {
+                        IssueLevel::Error => theme.danger,
+                        IssueLevel::Warning => theme.accent,
+                        IssueLevel::Info => theme.muted_foreground,
+                    };
+                    issue_card(
+                        ui,
+                        issue_level(issue.level),
+                        badge_color,
+                        &issue.title,
+                        &issue.detail,
                     );
-                    ui.text(&path).w_fill().text_sm().truncate().tooltip(&path);
-                    if ui
-                        .button("选择输出文件")
-                        .icon(IconName::FolderOpen)
-                        .outline()
-                        .w_fill()
-                        .clicked()
-                    {
-                        let mut dialog = FileDialog::save_file()
-                            .title("保存合并后的 Excel 文件")
-                            .file_name("合并结果.xlsx")
-                            .filter("Excel 文件", &["xlsx"]);
-                        if let Some(path) = &self.output_view.path {
-                            if let Some(directory) = path.parent() {
-                                dialog = dialog.directory(directory);
-                            }
-                            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                                dialog = dialog.file_name(name);
-                            }
-                        }
-                        ui.show_file_dialog("xlsx-output", dialog);
-                    }
                 }
-                ui.separator();
-                let label = if self.output_view.postgres {
-                    "检查并导入"
-                } else {
-                    "检查并导出"
-                };
-                if ui
-                    .button(label)
-                    .primary()
-                    .w_fill()
-                    .disabled(!ready)
-                    .clicked()
-                {
-                    self.start_output(ui);
+                for warning in &self.warnings {
+                    issue_card(ui, "警告", theme.accent, "文件读取提示", warning);
                 }
             });
+        });
     }
 
-    fn database_target(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn open_profiles_manager(&mut self, ui: &mut Ui<'_>) {
         if !self.output_view.profiles_loaded {
             self.load_profiles();
         }
-        let view = &mut self.output_view;
-        let choices = profile_choices(&view.profiles, "选择连接");
-        if ui
-            .select(&mut view.profile_name, &choices)
-            .aria_label("PostgreSQL 连接")
-            .w_fill()
-            .changed()
-        {
-            view.database_password.clear();
-            view.remember_password = false;
+        let current = self.output_view.profile_name.clone();
+        self.output_view.select_profile_editor(current);
+        self.status.clear();
+        self.error = None;
+        ui.open_dialog("profiles");
+    }
+
+    pub(super) fn open_database_target_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !self.output_view.profiles_loaded {
+            self.load_profiles();
         }
-        if ui
-            .button("管理数据库连接")
-            .icon(IconName::Settings)
-            .outline()
-            .w_fill()
-            .clicked()
-        {
-            view.select_profile_editor(view.profile_name.clone());
-            self.status.clear();
-            self.error = None;
-            ui.open_dialog("profiles");
+        if self.output_view.profiles.is_empty() {
+            self.open_profiles_manager(ui);
+        } else {
+            ui.open_dialog("database-target");
         }
-        ui.text_input(&mut view.database_password)
-            .placeholder("密码（留空使用系统凭据）")
-            .aria_label("导入密码")
-            .password()
-            .w_fill();
-        ui.checkbox(&mut view.remember_password, "记住本次密码");
-        ui.text_input(&mut view.schema)
-            .placeholder("Schema")
-            .aria_label("目标 Schema")
-            .w_fill();
-        ui.text_input(&mut view.table)
-            .placeholder("目标表名")
-            .aria_label("目标表名")
-            .w_fill();
-        ui.select(&mut view.strategy, &STRATEGIES)
-            .aria_label("目标表已存在时")
-            .w_fill();
-        ui.select(
-            &mut view.format,
-            &[("binary", "二进制 COPY"), ("text", "文本 COPY")],
-        )
-        .aria_label("COPY 格式")
-        .w_fill();
-        ui.select(
-            &mut view.persistence,
-            &[("logged", "持久表"), ("unlogged", "UNLOGGED 表")],
-        )
-        .aria_label("表持久性")
-        .w_fill();
-        ui.checkbox(&mut view.empty_as_null, "空值写入 NULL");
-        ui.checkbox(&mut view.fast_mode, "快速模式")
-            .tooltip("新建或清空表时尝试 COPY FREEZE，并使用异步提交");
     }
 
     fn load_profiles(&mut self) {
@@ -557,7 +569,7 @@ impl SheetForge {
             self.report_error(error.to_string());
             return;
         }
-        self.output_view.path = Some(path);
+        self.output_view.set_path(Some(path));
         self.error = None;
     }
 
@@ -584,17 +596,23 @@ impl SheetForge {
         Ok(())
     }
 
-    fn start_output(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn start_output(&mut self, ui: &mut Ui<'_>) {
         match self.output_view.request() {
             Ok(Destination::Excel { path, overwrite }) => {
                 if let Err(error) = self.validate_excel_output(&path) {
                     self.report_error(error.to_string());
                 } else {
+                    self.output_view.set_path(Some(path.clone()));
                     self.check(ui, Some(Destination::Excel { path, overwrite }));
                 }
             }
             Ok(destination) => self.check(ui, Some(destination)),
-            Err(error) => self.report_error(error.to_string()),
+            Err(error) => {
+                self.report_error(error.to_string());
+                if self.output_view.postgres {
+                    self.open_database_target_dialog(ui);
+                }
+            }
         }
     }
 
@@ -688,12 +706,109 @@ impl SheetForge {
                 self.confirmation = None;
             }
         }
+        self.database_target_dialog(ui);
         self.profile_editor(ui);
     }
 
+    fn database_target_dialog(&mut self, ui: &mut Ui<'_>) {
+        let mut manage_profiles = false;
+        let busy = self.is_busy();
+        ui.dialog("database-target")
+            .title("配置 PostgreSQL 导入目标")
+            .children(|ui| {
+                let view = &mut self.output_view;
+                ui.column().w(440).gap(9).disabled(busy).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("使用已保存的连接").text_sm().font_semibold();
+                        ui.spacer();
+                        if ui
+                            .button("管理连接…")
+                            .icon(IconName::Settings)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            manage_profiles = true;
+                        }
+                    });
+                    let choices = profile_choices(&view.profiles, "选择连接");
+                    if ui
+                        .select(&mut view.profile_name, &choices)
+                        .aria_label("PostgreSQL 连接")
+                        .w_fill()
+                        .changed()
+                    {
+                        view.database_password.clear();
+                        view.remember_password = false;
+                    }
+                    ui.text_input(&mut view.database_password)
+                        .placeholder("密码（留空则使用系统凭据）")
+                        .aria_label("导入密码")
+                        .password()
+                        .w_fill();
+                    ui.checkbox(&mut view.remember_password, "记住本次密码到系统凭据");
+                    ui.separator();
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.column().w(140).gap(4).children(|ui| {
+                            ui.text("Schema").text_sm().muted();
+                            ui.text_input(&mut view.schema)
+                                .placeholder("public")
+                                .aria_label("目标 Schema")
+                                .w_fill();
+                        });
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("目标表名").text_sm().muted();
+                            ui.text_input(&mut view.table)
+                                .placeholder("例如：customer_data")
+                                .aria_label("目标表名")
+                                .w_fill();
+                        });
+                    });
+                    ui.text("目标表已存在时").text_sm().muted();
+                    ui.select(&mut view.strategy, &STRATEGIES)
+                        .aria_label("目标表已存在时")
+                        .w_fill();
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("COPY 格式").text_sm().muted();
+                            ui.select(
+                                &mut view.format,
+                                &[("binary", "二进制 COPY（推荐）"), ("text", "文本 COPY")],
+                            )
+                            .aria_label("COPY 格式")
+                            .w_fill();
+                        });
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("表持久性").text_sm().muted();
+                            ui.select(
+                                &mut view.persistence,
+                                &[("logged", "持久表"), ("unlogged", "UNLOGGED 表")],
+                            )
+                            .aria_label("表持久性")
+                            .w_fill();
+                        });
+                    });
+                    ui.row().w_fill().gap(14).children(|ui| {
+                        ui.checkbox(&mut view.empty_as_null, "空值写入 NULL");
+                        ui.checkbox(&mut view.fast_mode, "快速模式")
+                            .tooltip("新建或清空表时尝试 COPY FREEZE，并使用异步提交");
+                    });
+                    ui.row().w_fill().justify_end().children(|ui| {
+                        if ui.button("完成").primary().clicked() {
+                            ui.close_dialog("database-target");
+                        }
+                    });
+                });
+            });
+        if manage_profiles {
+            ui.close_dialog("database-target");
+            self.open_profiles_manager(ui);
+        }
+    }
+
     fn profile_editor(&mut self, ui: &mut Ui<'_>) {
+        let busy = self.is_busy();
         let view = &mut self.output_view;
-        let busy = self.job.is_some();
         let mut test = false;
         let mut save = false;
         let mut delete = false;
@@ -869,6 +984,26 @@ impl SheetForge {
     }
 }
 
+fn issue_card(ui: &mut Ui<'_>, level: &str, badge_color: cpui::Color, title: &str, detail: &str) {
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(4)
+        .bg_muted()
+        .bordered()
+        .rounded_md()
+        .children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text(format_args!("[{level}]"))
+                    .text_sm()
+                    .font_bold()
+                    .text_color(badge_color);
+                ui.text(title).font_semibold().w_fill();
+            });
+            ui.text(detail).text_sm().w_fill().selectable();
+        });
+}
+
 fn optional_password(password: &str) -> Option<String> {
     (!password.is_empty()).then(|| password.to_owned())
 }
@@ -882,11 +1017,11 @@ fn profile_choices(
         .collect()
 }
 
-fn tab(active: bool) -> cpui::ButtonVariant {
+fn tab(active: bool) -> ButtonVariant {
     if active {
-        cpui::ButtonVariant::Secondary
+        ButtonVariant::Primary
     } else {
-        cpui::ButtonVariant::Ghost
+        ButtonVariant::Outline
     }
 }
 
@@ -928,5 +1063,19 @@ mod tests {
         assert_eq!(request.if_exists, "replace");
         assert_eq!(request.password.as_deref(), Some("sample"));
         assert!(!request.remember_password);
+    }
+
+    #[test]
+    fn excel_request_reads_and_normalizes_inline_path_text() {
+        let mut view = OutputView {
+            path_text: "  C:\\tmp\\report  ".into(),
+            ..OutputView::default()
+        };
+        view.sync_path_from_text();
+        let Destination::Excel { path, overwrite } = view.request().unwrap() else {
+            panic!("expected Excel destination");
+        };
+        assert_eq!(path, PathBuf::from("C:\\tmp\\report.xlsx"));
+        assert!(!overwrite);
     }
 }
