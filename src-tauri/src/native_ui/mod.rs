@@ -66,7 +66,7 @@ fn window_options() -> Options {
     options
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Page {
     #[default]
     Sources,
@@ -343,6 +343,24 @@ impl SheetForge {
         self.refresh_plan();
     }
 
+    pub(super) fn switch_page(&mut self, ui: &mut Ui<'_>, next: Page) {
+        if self.page == next {
+            return;
+        }
+        match self.page {
+            Page::Sources => {
+                self.flush_header_drafts(ui);
+            }
+            Page::Mapping => {
+                if self.flush_mapping_drafts(ui) {
+                    return;
+                }
+            }
+            Page::Output => {}
+        }
+        self.page = next;
+    }
+
     fn refresh_plan(&mut self) {
         self.headers = build_output_plan(&self.sources, &self.options).headers;
         self.mapping_view
@@ -490,6 +508,7 @@ impl SheetForge {
         let busy = self.is_busy();
         let selected_count = self.sources.iter().filter(|table| table.enabled).count();
         let mut open_profiles = false;
+        let mut next_page = None;
         ui.row()
             .w_fill()
             .px(18)
@@ -534,7 +553,7 @@ impl SheetForge {
                         ButtonVariant::Ghost
                     };
                     if ui.button(label).icon(icon).variant(variant).clicked() {
-                        self.page = page;
+                        next_page = Some(page);
                     }
                 }
                 ui.spacer();
@@ -578,6 +597,9 @@ impl SheetForge {
                     ui.open_dialog("about");
                 }
             });
+        if let Some(page) = next_page {
+            self.switch_page(ui, page);
+        }
         if open_profiles {
             self.open_profiles_manager(ui);
         }
@@ -824,7 +846,11 @@ impl SheetForge {
             self.open_database_target_dialog(ui);
         }
         if start_run {
-            self.start_output(ui);
+            if self.flush_header_drafts(ui) {
+                self.status = "正在应用修改后的表头，请稍候完成后再开始合并".into();
+            } else if !self.flush_mapping_drafts(ui) {
+                self.start_output(ui);
+            }
         }
     }
 

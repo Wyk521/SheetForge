@@ -220,6 +220,7 @@ impl FastGridState {
             .keys(NAV_KEYS)
             .aria_label("数据预览表格")
             .response();
+        ui.grab(&response);
 
         let rect = response.rect();
         if rect.w > 0.0 && rect.h > 0.0 && rect != self.viewport {
@@ -285,7 +286,7 @@ impl FastGridState {
                             }
                         }
                     }
-                } else if pressed && contains(rect, px, py) {
+                } else if pressed && response.pressed() && contains(rect, px, py) {
                     let in_h_bar = max_x > 0.0
                         && py >= rect.y + rect.h - BAR_HIT
                         && py <= rect.y + rect.h
@@ -814,5 +815,56 @@ mod tests {
         context.input.scroll_x = -80_000.0;
         frame(&mut context, &mut app);
         assert_eq!(app.grid.visible_columns(512).start, 0);
+    }
+
+    #[test]
+    fn fast_grid_ignores_clicks_behind_a_modal_dialog() {
+        struct ModalHost {
+            headers: Vec<String>,
+            rows: Vec<Vec<String>>,
+            grid: FastGridState,
+            theme: Theme,
+        }
+        impl App for ModalHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.theme = ui.theme();
+                self.grid
+                    .show(ui, TAG_MERGED_PREVIEW, &self.headers, &self.rows);
+                ui.open_dialog("cover");
+                ui.dialog("cover").title("遮挡弹窗").children(|ui| {
+                    ui.text("弹窗内容");
+                });
+            }
+            fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+                if tag == TAG_MERGED_PREVIEW {
+                    self.grid
+                        .paint(frame, rect, self.theme, &self.headers, &self.rows);
+                }
+            }
+        }
+
+        let mut app = ModalHost {
+            headers: vec!["姓名".into(), "金额".into()],
+            rows: vec![vec!["甲".into(), "100".into()]],
+            grid: FastGridState::default(),
+            theme: Theme::light(),
+        };
+        let mut target = Offscreen::new(600.0, 400.0, 1.0).unwrap();
+        let mut context = Context::new(Theme {
+            motion: 0.0,
+            ..Theme::light()
+        });
+        context.frame(&mut target, &mut app);
+        context.frame(&mut target, &mut app);
+
+        let body = app.grid.body_rect(app.grid.viewport);
+        context.input.pointer = Some((body.x + 20.0, body.y + 12.0));
+        context.input.pressed = true;
+        context.input.down = true;
+        context.frame(&mut target, &mut app);
+        assert_eq!(
+            app.grid.selected, None,
+            "clicks on a modal overlay must not select cells behind it"
+        );
     }
 }

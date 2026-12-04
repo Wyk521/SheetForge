@@ -267,6 +267,43 @@ pub(super) fn apply_rename_with_resolution(
     Ok(plan.conflicts.len())
 }
 
+pub(super) fn enable_non_conflicting(
+    tables: &mut [SourceTable],
+    members: &[Field],
+) -> (usize, usize) {
+    let mut enabled_count = 0;
+    let mut skipped_conflicts = 0;
+    for &(table_index, field_index) in members {
+        let Some(table) = tables.get_mut(table_index) else {
+            continue;
+        };
+        let Some(mapping) = table.mappings.get(field_index) else {
+            continue;
+        };
+        if mapping.enabled {
+            continue;
+        }
+        let target_key = header_key(&mapping.target_name);
+        let collides = !target_key.is_empty()
+            && table
+                .mappings
+                .iter()
+                .enumerate()
+                .any(|(other_index, other)| {
+                    other_index != field_index
+                        && other.enabled
+                        && header_key(&other.target_name) == target_key
+                });
+        if collides {
+            skipped_conflicts += 1;
+        } else {
+            table.mappings[field_index].enabled = true;
+            enabled_count += 1;
+        }
+    }
+    (enabled_count, skipped_conflicts)
+}
+
 pub(super) fn apply_fields(
     tables: &mut [SourceTable],
     options: &mut MergeOptions,

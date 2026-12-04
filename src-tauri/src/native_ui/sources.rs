@@ -205,7 +205,7 @@ impl SheetForge {
                     .disabled(selected == 0)
                     .clicked()
             {
-                self.page = Page::Mapping;
+                self.switch_page(ui, Page::Mapping);
             }
         });
 
@@ -382,6 +382,27 @@ impl SheetForge {
         self.open_picker(ui, DialogKind::OpenFolder, jobs::open_folder_dialog);
     }
 
+    pub(super) fn flush_header_drafts(&mut self, ui: &mut Ui<'_>) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let pending: Vec<_> = self
+            .source_view
+            .header_drafts
+            .drain()
+            .filter_map(|(index, (start, count))| {
+                let table = self.sources.get(index)?;
+                ((table.header_row, table.header_rows) != (start, count))
+                    .then_some((index, start, count))
+            })
+            .collect();
+        if let Some((index, start, count)) = pending.into_iter().next() {
+            self.reload_single_table(ui, index, start, count);
+            return true;
+        }
+        false
+    }
+
     fn reload_single_table(&mut self, ui: &mut Ui<'_>, index: usize, start: usize, count: usize) {
         if self.is_busy() {
             return;
@@ -451,6 +472,7 @@ impl SheetForge {
             .show(|ui, index| match self.source_view.rows[index] {
                 SourceRow::Group(group_index) => {
                     let group = &self.source_view.groups[group_index];
+                    let group_path = group.path.clone();
                     let collapsed = self.source_view.collapsed.contains(&group.path)
                         && self.source_view.query.trim().is_empty();
                     let count = group
@@ -462,89 +484,95 @@ impl SheetForge {
                         let table = &self.sources[idx];
                         (table.header_row, table.header_rows)
                     });
-                    ui.row()
-                        .fill()
-                        .px(14)
-                        .gap(8)
-                        .items_center()
-                        .bg(theme.muted)
-                        .children(|ui| {
-                            let icon = if collapsed {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            };
-                            if ui
-                                .button(if collapsed { "展开" } else { "折叠" })
-                                .icon(icon)
-                                .icon_only()
-                                .small()
-                                .ghost()
-                                .tooltip(if collapsed {
-                                    "展开工作表"
+                    ui.key(("src-group", &group_path), |ui| {
+                        ui.row()
+                            .fill()
+                            .px(14)
+                            .gap(8)
+                            .items_center()
+                            .bg(theme.muted)
+                            .children(|ui| {
+                                let icon = if collapsed {
+                                    IconName::ChevronRight
                                 } else {
-                                    "折叠工作表"
-                                })
-                                .disabled(!self.source_view.query.trim().is_empty())
-                                .clicked()
-                            {
-                                collapse = Some(group_index);
-                            }
-                            let mut all = count == group.matching.len();
-                            let partial = count > 0 && !all;
-                            if ui
-                                .checkbox(&mut all, "")
-                                .aria_label(format_args!("选择 {} 中的匹配工作表", group.name))
-                                .indeterminate(partial)
-                                .tooltip("选择此文件中匹配的工作表")
-                                .disabled(busy)
-                                .changed()
-                            {
-                                for &member in &group.matching {
-                                    self.sources[member].enabled = all;
-                                }
-                                changed = true;
-                            }
-                            ui.text(&group.name)
-                                .font_semibold()
-                                .w_fill()
-                                .truncate()
-                                .tooltip(group.path.display());
-                            ui.text(format_args!("{count} / {} 表", group.matching.len()))
-                                .text_sm()
-                                .muted();
-                            if group.members.len() > 1 {
-                                let tip = first_header.map_or_else(
-                                    || "将首张表的表头设置应用到整簿".into(),
-                                    |(row, rows)| {
-                                        format!(
-                                            "按首张表设置（第 {row} 行起，占 {rows} 行）统一整簿表头"
-                                        )
-                                    },
-                                );
+                                    IconName::ChevronDown
+                                };
                                 if ui
-                                    .button("统一表头")
+                                    .button(if collapsed { "展开" } else { "折叠" })
+                                    .icon(icon)
+                                    .icon_only()
                                     .small()
-                                    .outline()
-                                    .tooltip(tip)
+                                    .ghost()
+                                    .tooltip(if collapsed {
+                                        "展开工作表"
+                                    } else {
+                                        "折叠工作表"
+                                    })
+                                    .disabled(!self.source_view.query.trim().is_empty())
+                                    .clicked()
+                                {
+                                    collapse = Some(group_index);
+                                }
+                                let mut all = count == group.matching.len();
+                                let partial = count > 0 && !all;
+                                if ui
+                                    .checkbox(&mut all, "")
+                                    .aria_label(format_args!("选择 {} 中的匹配工作表", group.name))
+                                    .indeterminate(partial)
+                                    .tooltip("选择此文件中匹配的工作表")
+                                    .disabled(busy)
+                                    .changed()
+                                {
+                                    for &member in &group.matching {
+                                        self.sources[member].enabled = all;
+                                    }
+                                    changed = true;
+                                }
+                                ui.text(&group.name)
+                                    .font_semibold()
+                                    .w_fill()
+                                    .truncate()
+                                    .tooltip(group.path.display());
+                                ui.text(format_args!("{count} / {} 表", group.matching.len()))
+                                    .text_sm()
+                                    .muted();
+                                if group.members.len() > 1 {
+                                    let tip = first_header.map_or_else(
+                                        || "将首张表的表头设置应用到整簿".into(),
+                                        |(row, rows)| {
+                                            format!(
+                                                "按首张表设置（第 {row} 行起，占 {rows} 行）统一整簿表头"
+                                            )
+                                        },
+                                    );
+                                    if ui
+                                        .button("统一表头")
+                                        .small()
+                                        .outline()
+                                        .tooltip(tip)
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        unify_group = Some(group_index);
+                                    }
+                                }
+                                if ui
+                                    .button("移除整簿")
+                                    .small()
+                                    .ghost()
                                     .disabled(busy)
                                     .clicked()
                                 {
-                                    unify_group = Some(group_index);
+                                    removal = Some(Removal::Group(group.path.clone()));
                                 }
-                            }
-                            if ui
-                                .button("移除整簿")
-                                .small()
-                                .ghost()
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                removal = Some(Removal::Group(group.path.clone()));
-                            }
-                        });
+                            });
+                    });
                 }
                 SourceRow::Table(table_index) => {
+                    let row_key = (
+                        self.sources[table_index].path.clone(),
+                        self.sources[table_index].sheet_name.clone(),
+                    );
                     let table = &mut self.sources[table_index];
                     let saved = (table.header_row, table.header_rows);
                     let mut draft = self
@@ -558,94 +586,100 @@ impl SheetForge {
                     } else {
                         theme.surface.mix(theme.muted, 0.33)
                     };
-                    ui.row()
-                        .fill()
-                        .px(14)
-                        .pl(40)
-                        .gap(8)
-                        .items_center()
-                        .bg(background)
-                        .children(|ui| {
-                            let source_name = table.display_name();
-                            changed |= ui
-                                .checkbox(&mut table.enabled, "")
-                                .aria_label(format_args!("合并 {source_name}"))
-                                .tooltip("纳入合并")
-                                .disabled(busy)
-                                .changed();
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.text(&table.sheet_name)
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(&table.sheet_name);
-                                if table.suggested_header_row > 0
-                                    && (table.suggested_header_row != table.header_row
-                                        || table.header_rows != 1)
-                                    && ui
-                                        .button(format_args!("用第{}行", table.suggested_header_row))
-                                        .small()
-                                        .ghost()
-                                        .tooltip(format_args!(
-                                            "采用系统建议的表头行（第 {} 行）",
-                                            table.suggested_header_row
-                                        ))
-                                        .disabled(busy)
-                                        .clicked()
-                                {
-                                    reload_table = Some((table_index, table.suggested_header_row, 1));
-                                }
-                            });
-                            ui.text(format_args!(
-                                "{}行 · {}列",
-                                format_count(table.estimated_rows),
-                                table.headers.len()
-                            ))
-                            .text_sm()
-                            .mono()
-                            .muted()
-                            .w(120);
-                            let row_resp = ui
-                                .number_input(&mut draft.0, 1..=100_000)
-                                .small()
-                                .w(54)
-                                .aria_label(format_args!("{source_name} 表头开始行"))
-                                .tooltip("表头起始行（点 +/- 或按回车生效）")
-                                .disabled(busy)
-                                .response();
-                            let count_resp = ui
-                                .number_input(&mut draft.1, 1..=3)
-                                .small()
-                                .w(36)
-                                .aria_label(format_args!("{source_name} 表头占用行数"))
-                                .tooltip("表头占用行数（1-3 行）")
-                                .disabled(busy)
-                                .response();
-                            let any_focused = row_resp.focused() || count_resp.focused();
-                            let enter_pressed = (row_resp.focused()
-                                && ui.key_pressed_on(&row_resp, Key::Enter))
-                                || (count_resp.focused()
-                                    && ui.key_pressed_on(&count_resp, Key::Enter));
-                            if draft != saved {
-                                if !any_focused || enter_pressed {
-                                    self.source_view.header_drafts.remove(&table_index);
-                                    if reload_table.is_none() {
-                                        reload_table = Some((table_index, draft.0, draft.1));
+                    ui.key(("src-table", &row_key), |ui| {
+                        ui.row()
+                            .fill()
+                            .px(14)
+                            .pl(40)
+                            .gap(8)
+                            .items_center()
+                            .bg(background)
+                            .children(|ui| {
+                                let source_name = table.display_name();
+                                changed |= ui
+                                    .checkbox(&mut table.enabled, "")
+                                    .aria_label(format_args!("合并 {source_name}"))
+                                    .tooltip("纳入合并")
+                                    .disabled(busy)
+                                    .changed();
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    ui.text(&table.sheet_name)
+                                        .w_fill()
+                                        .truncate()
+                                        .tooltip(&table.sheet_name);
+                                    if table.suggested_header_row > 0
+                                        && (table.suggested_header_row != table.header_row
+                                            || table.header_rows != 1)
+                                        && ui
+                                            .button(format_args!(
+                                                "用第{}行",
+                                                table.suggested_header_row
+                                            ))
+                                            .small()
+                                            .ghost()
+                                            .tooltip(format_args!(
+                                                "采用系统建议的表头行（第 {} 行）",
+                                                table.suggested_header_row
+                                            ))
+                                            .disabled(busy)
+                                            .clicked()
+                                    {
+                                        reload_table =
+                                            Some((table_index, table.suggested_header_row, 1));
+                                    }
+                                });
+                                ui.text(format_args!(
+                                    "{}行 · {}列",
+                                    format_count(table.estimated_rows),
+                                    table.headers.len()
+                                ))
+                                .text_sm()
+                                .mono()
+                                .muted()
+                                .w(120);
+                                let row_resp = ui
+                                    .number_input(&mut draft.0, 1..=100_000)
+                                    .small()
+                                    .w(54)
+                                    .aria_label(format_args!("{source_name} 表头开始行"))
+                                    .tooltip("表头起始行（点 +/- 或按回车生效）")
+                                    .disabled(busy)
+                                    .response();
+                                let count_resp = ui
+                                    .number_input(&mut draft.1, 1..=3)
+                                    .small()
+                                    .w(36)
+                                    .aria_label(format_args!("{source_name} 表头占用行数"))
+                                    .tooltip("表头占用行数（1-3 行）")
+                                    .disabled(busy)
+                                    .response();
+                                let any_focused = row_resp.focused() || count_resp.focused();
+                                let enter_pressed = (row_resp.focused()
+                                    && ui.key_pressed_on(&row_resp, Key::Enter))
+                                    || (count_resp.focused()
+                                        && ui.key_pressed_on(&count_resp, Key::Enter));
+                                if draft != saved {
+                                    if !any_focused || enter_pressed {
+                                        self.source_view.header_drafts.remove(&table_index);
+                                        if reload_table.is_none() {
+                                            reload_table = Some((table_index, draft.0, draft.1));
+                                        }
+                                    } else {
+                                        self.source_view.header_drafts.insert(table_index, draft);
                                     }
                                 } else {
-                                    self.source_view.header_drafts.insert(table_index, draft);
+                                    self.source_view.header_drafts.remove(&table_index);
                                 }
-                            } else {
-                                self.source_view.header_drafts.remove(&table_index);
-                            }
-                            ui.row().w(116).gap(4).children(|ui| {
-                                if ui.button("预览").small().outline().disabled(busy).clicked() {
-                                    preview = Some(table_index);
-                                }
-                                if ui.button("移除").small().ghost().disabled(busy).clicked() {
-                                    removal = Some(Removal::Table(table_index));
-                                }
+                                ui.row().w(116).gap(4).children(|ui| {
+                                    if ui.button("预览").small().outline().disabled(busy).clicked() {
+                                        preview = Some(table_index);
+                                    }
+                                    if ui.button("移除").small().ghost().disabled(busy).clicked() {
+                                        removal = Some(Removal::Table(table_index));
+                                    }
+                                });
                             });
-                        });
+                    });
                 }
             });
         if let Some(index) = collapse {
@@ -678,7 +712,14 @@ impl SheetForge {
         };
         let subject = match &removal {
             Removal::Group(path) => path.display().to_string(),
-            Removal::Table(index) => self.sources[*index].display_name(),
+            Removal::Table(index) => match self.sources.get(*index) {
+                Some(table) => table.display_name(),
+                None => {
+                    self.source_view.removal = None;
+                    ui.close_dialog("remove-source");
+                    return;
+                }
+            },
         };
         if ui
             .dialog("remove-source")
@@ -701,7 +742,9 @@ impl SheetForge {
                     self.sources.retain(|source| source.path != path);
                 }
                 Removal::Table(index) => {
-                    self.sources.remove(index);
+                    if index < self.sources.len() {
+                        self.sources.remove(index);
+                    }
                 }
             }
             self.source_preview = None;
@@ -735,8 +778,14 @@ impl SheetForge {
     pub(super) fn source_dialogs(&mut self, ui: &mut Ui<'_>) {
         self.remove_source_dialog(ui);
         if let Some(index) = self.source_preview_index {
+            let Some(table) = self.sources.get(index) else {
+                self.source_preview = None;
+                self.source_preview_index = None;
+                self.source_view.preview_grid.reset();
+                ui.close_dialog("source-preview");
+                return;
+            };
             let busy = self.is_busy();
-            let table = &self.sources[index];
             let mut refresh = false;
             ui.sheet("source-preview")
                 .side(Side::Right)
@@ -846,5 +895,30 @@ mod tests {
             .map(|group| group.name.as_str())
             .collect();
         assert_eq!(names, ["a_book.csv", "B_book.csv"]);
+    }
+
+    #[test]
+    fn source_dialogs_recover_safely_from_stale_table_indices() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct DialogHost(SheetForge);
+        impl App for DialogHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.source_dialogs(ui);
+            }
+        }
+
+        let mut app = SheetForge::default();
+        app.source_view.removal = Some(Removal::Table(99));
+        app.source_preview_index = Some(42);
+        let mut host = DialogHost(app);
+        let mut target = Offscreen::new(800.0, 600.0, 1.0).unwrap();
+        let mut context = Context::new(Theme {
+            motion: 0.0,
+            ..Theme::light()
+        });
+        context.frame(&mut target, &mut host);
+        assert!(host.0.source_view.removal.is_none());
+        assert!(host.0.source_preview_index.is_none());
     }
 }

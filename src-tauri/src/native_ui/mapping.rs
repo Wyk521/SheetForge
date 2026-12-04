@@ -38,6 +38,7 @@ struct SplitDialogState {
     group_target: String,
     members: Vec<Field>,
     target: String,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -126,7 +127,10 @@ impl MappingView {
         };
         let valid_keys: HashSet<GroupKey> = self.groups.iter().map(group_key).collect();
         self.expanded.retain(|key| valid_keys.contains(key));
-        self.target_drafts.retain(|key, _| valid_keys.contains(key));
+        self.target_drafts.clear();
+        self.source_target_drafts.clear();
+        self.focused_group_input = None;
+        self.focused_source_input = None;
         self.checked_sources.retain(|key, members| {
             let Some(group) = self.groups.iter().find(|group| group_key(group) == *key) else {
                 return false;
@@ -134,13 +138,6 @@ impl MappingView {
             members.retain(|field| group.members.contains(field));
             !members.is_empty()
         });
-        let valid_fields: HashSet<Field> = self
-            .groups
-            .iter()
-            .flat_map(|group| group.members.iter().copied())
-            .collect();
-        self.source_target_drafts
-            .retain(|field, _| valid_fields.contains(field));
         self.filter(tables);
     }
 
@@ -414,7 +411,7 @@ impl SheetForge {
             self.invalidate_results();
         }
         if go_preview {
-            self.page = Page::Output;
+            self.switch_page(ui, Page::Output);
         }
     }
 
@@ -477,12 +474,21 @@ impl SheetForge {
                             .checkbox(&mut self.mapping_view.only_shared, "只看多表字段")
                             .changed();
                         ui.row().gap(4).items_center().children(|ui| {
-                            for (filter, label) in [
-                                (StatusFilter::All, format!("全部 ({total_groups})")),
-                                (StatusFilter::Enabled, format!("已保留 ({enabled_groups})")),
+                            for (filter, label, tip) in [
+                                (
+                                    StatusFilter::All,
+                                    format!("全部 ({total_groups})"),
+                                    "显示所有字段",
+                                ),
+                                (
+                                    StatusFilter::Enabled,
+                                    format!("已保留 ({enabled_groups})"),
+                                    "显示全部或部分来源已保留的字段",
+                                ),
                                 (
                                     StatusFilter::Excluded,
-                                    format!("已排除 ({excluded_groups})"),
+                                    format!("含排除 ({excluded_groups})"),
+                                    "显示已完全排除或部分来源被排除的字段",
                                 ),
                             ] {
                                 let active = self.mapping_view.status_filter == filter;
@@ -494,6 +500,7 @@ impl SheetForge {
                                         ButtonVariant::Ghost
                                     })
                                     .small()
+                                    .tooltip(tip)
                                     .clicked()
                                     && !active
                                 {
@@ -762,13 +769,14 @@ impl SheetForge {
                                                         }
                                                     });
 
-                                                // Inline target field input
-                                                let draft = view
+                                                // Inline target field input (only store draft when edited)
+                                                let mut draft = view
                                                     .target_drafts
-                                                    .entry(key.clone())
-                                                    .or_insert_with(|| group.target.clone());
+                                                    .get(&key)
+                                                    .cloned()
+                                                    .unwrap_or_else(|| group.target.clone());
                                                 let input_resp = ui
-                                                    .text_input(draft)
+                                                    .text_input(&mut draft)
                                                     .aria_label(format_args!(
                                                         "{} 的目标字段",
                                                         group.name
@@ -784,13 +792,19 @@ impl SheetForge {
                                                 if input_resp.focused()
                                                     && ui.key_pressed_on(&input_resp, Key::Escape)
                                                 {
-                                                    *draft = group.target.clone();
+                                                    view.target_drafts.remove(&key);
                                                 } else if input_resp.submitted() {
                                                     actions.push(MappingAction::RenameGroup {
                                                         key: key.clone(),
                                                         members: group.members.clone(),
-                                                        target: draft.clone(),
+                                                        target: draft,
                                                     });
+                                                } else if input_resp.changed() {
+                                                    if draft == group.target {
+                                                        view.target_drafts.remove(&key);
+                                                    } else {
+                                                        view.target_drafts.insert(key.clone(), draft);
+                                                    }
                                                 }
 
                                                 // Prominent enable/exclude Switch!
@@ -1025,14 +1039,15 @@ impl SheetForge {
                                                 }
 
                                                 if multi {
-                                                    let draft = view
+                                                    let mut draft = view
                                                         .source_target_drafts
-                                                        .entry(field)
-                                                        .or_insert_with(|| {
+                                                        .get(&field)
+                                                        .cloned()
+                                                        .unwrap_or_else(|| {
                                                             mapping.target_name.clone()
                                                         });
                                                     let resp = ui
-                                                        .text_input(draft)
+                                                        .text_input(&mut draft)
                                                         .aria_label(format_args!(
                                                             "{name} 的目标字段"
                                                         ))
@@ -1047,13 +1062,21 @@ impl SheetForge {
                                                     if resp.focused()
                                                         && ui.key_pressed_on(&resp, Key::Escape)
                                                     {
-                                                        *draft = mapping.target_name.clone();
+                                                        view.source_target_drafts.remove(&field);
                                                     } else if resp.submitted() {
                                                         actions.push(MappingAction::RenameMember {
                                                             group_key: key.clone(),
                                                             field,
-                                                            target: draft.clone(),
+                                                            target: draft,
                                                         });
+                                                    } else if resp.changed() {
+                                                        if draft == mapping.target_name {
+                                                            view.source_target_drafts
+                                                                .remove(&field);
+                                                        } else {
+                                                            view.source_target_drafts
+                                                                .insert(field, draft);
+                                                        }
                                                     }
                                                 }
 
@@ -1105,15 +1128,24 @@ impl SheetForge {
                 }
             });
 
-        // Commit inline target rename on blur (matching Vue @change behavior).
+        // Commit inline target rename on blur (matching Vue @change behavior),
+        // skipping when the same row was just reset or a modal action was triggered.
+        let opens_modal = actions.iter().any(|action| {
+            matches!(
+                action,
+                MappingAction::PreviewSource(_) | MappingAction::OpenSplit { .. }
+            )
+        });
         let prev_group_focus = self.mapping_view.focused_group_input.clone();
         self.mapping_view.focused_group_input = next_focused_group.clone();
         if let Some(prev_key) = prev_group_focus {
-            if next_focused_group.as_ref() != Some(&prev_key)
-                && !actions
-                    .iter()
-                    .any(|action| matches!(action, MappingAction::RenameGroup { key, .. } if *key == prev_key))
-            {
+            let suppressed = opens_modal
+                || actions.iter().any(|action| match action {
+                    MappingAction::RenameGroup { key, .. }
+                    | MappingAction::ResetGroup { key, .. } => *key == prev_key,
+                    _ => false,
+                });
+            if next_focused_group.as_ref() != Some(&prev_key) && !suppressed {
                 if let Some(draft) = self.mapping_view.target_drafts.get(&prev_key).cloned() {
                     if let Some(group) = self
                         .mapping_view
@@ -1127,6 +1159,8 @@ impl SheetForge {
                                 members: group.members.clone(),
                                 target: draft,
                             });
+                        } else {
+                            self.mapping_view.target_drafts.remove(&prev_key);
                         }
                     }
                 }
@@ -1136,12 +1170,18 @@ impl SheetForge {
         let prev_source_focus = self.mapping_view.focused_source_input;
         self.mapping_view.focused_source_input = next_focused_source;
         if let Some(prev_field) = prev_source_focus {
-            if next_focused_source != Some(prev_field)
-                && !actions
-                    .iter()
-                    .any(|action| matches!(action, MappingAction::RenameMember { field, .. } if *field == prev_field))
-            {
-                if let Some(draft) = self.mapping_view.source_target_drafts.get(&prev_field).cloned()
+            let suppressed = opens_modal
+                || actions.iter().any(|action| match action {
+                    MappingAction::RenameMember { field, .. } => *field == prev_field,
+                    MappingAction::ResetGroup { members, .. } => members.contains(&prev_field),
+                    _ => false,
+                });
+            if next_focused_source != Some(prev_field) && !suppressed {
+                if let Some(draft) = self
+                    .mapping_view
+                    .source_target_drafts
+                    .get(&prev_field)
+                    .cloned()
                 {
                     if let Some(mapping) = self
                         .sources
@@ -1158,6 +1198,8 @@ impl SheetForge {
                                 field: prev_field,
                                 target: draft,
                             });
+                        } else {
+                            self.mapping_view.source_target_drafts.remove(&prev_field);
                         }
                     }
                 }
@@ -1292,22 +1334,36 @@ impl SheetForge {
                 if members.is_empty() {
                     return;
                 }
-                match workspace::apply_fields(
-                    &mut self.sources,
-                    &mut self.options,
-                    &members,
-                    Change::Enabled(enabled),
-                ) {
-                    Ok(()) => {
+                if enabled {
+                    let (changed, skipped) =
+                        workspace::enable_non_conflicting(&mut self.sources, &members);
+                    if changed > 0 {
                         self.error = None;
-                        self.status = if enabled {
-                            "已全部保留当前列表字段".into()
+                        self.status = if skipped > 0 {
+                            format!("已保留 {changed} 个来源列，跳过 {skipped} 个同表重名冲突列")
                         } else {
-                            "已全部排除当前列表字段".into()
+                            "已全部保留当前列表字段".into()
                         };
                         self.refresh_plan();
+                    } else if skipped > 0 {
+                        self.report_error(format!(
+                            "有 {skipped} 个已排除列与同表其他启用列重名，请改名后再启用"
+                        ));
                     }
-                    Err(error) => self.report_error(error.to_string()),
+                } else {
+                    match workspace::apply_fields(
+                        &mut self.sources,
+                        &mut self.options,
+                        &members,
+                        Change::Enabled(false),
+                    ) {
+                        Ok(()) => {
+                            self.error = None;
+                            self.status = "已全部排除当前列表字段".into();
+                            self.refresh_plan();
+                        }
+                        Err(error) => self.report_error(error.to_string()),
+                    }
                 }
             }
             MappingAction::MoveOutputColumn { from, to } => {
@@ -1338,10 +1394,77 @@ impl SheetForge {
                     group_target,
                     members,
                     target: String::new(),
+                    error: None,
                 };
                 ui.open_dialog("split-field");
             }
         }
+    }
+
+    /// Flushes any uncommitted inline target-name drafts before leaving Step 2 or starting export.
+    /// Returns `true` if a rename conflict dialog or validation error needs user attention first.
+    pub(super) fn flush_mapping_drafts(&mut self, ui: &mut Ui<'_>) -> bool {
+        let group_drafts: Vec<_> = self.mapping_view.target_drafts.drain().collect();
+        for (key, draft) in group_drafts {
+            let Some(group) = self
+                .mapping_view
+                .groups
+                .iter()
+                .find(|group| group_key(group) == key)
+            else {
+                continue;
+            };
+            let trimmed = draft.trim();
+            if trimmed == group.target.trim() {
+                continue;
+            }
+            if trimmed.is_empty() {
+                self.status = "目标字段不能为空；如需排除该字段，请关闭「保留/排除」开关".into();
+                return true;
+            }
+            let members = group.members.clone();
+            let was_expanded = self.mapping_view.expanded.contains(&key);
+            if !self.try_rename_fields(ui, Some(key), members, trimmed, was_expanded, false, false)
+            {
+                return true;
+            }
+        }
+
+        let source_drafts: Vec<_> = self.mapping_view.source_target_drafts.drain().collect();
+        for (field, draft) in source_drafts {
+            let Some(mapping) = self
+                .sources
+                .get(field.0)
+                .and_then(|table| table.mappings.get(field.1))
+            else {
+                continue;
+            };
+            let trimmed = draft.trim();
+            if trimmed == mapping.target_name.trim() {
+                continue;
+            }
+            if trimmed.is_empty() {
+                self.status = "目标字段不能为空".into();
+                return true;
+            }
+            let key = (
+                header_key(&mapping.source_name),
+                header_key(&mapping.target_name),
+            );
+            let changed_target = header_key(trimmed) != key.1;
+            if !self.try_rename_fields(
+                ui,
+                Some(key),
+                vec![field],
+                trimmed,
+                false,
+                changed_target,
+                false,
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1435,6 +1558,13 @@ impl SheetForge {
                 .w_fill()
                 .disabled(busy)
                 .response();
+            if input.changed() {
+                self.mapping_view.split_dialog.error = None;
+            }
+            if let Some(error) = &self.mapping_view.split_dialog.error {
+                let danger = ui.theme().danger;
+                ui.text(error).text_sm().text_color(danger).w_fill();
+            }
             if input.submitted() && !busy {
                 confirm = true;
             }
@@ -1459,11 +1589,11 @@ impl SheetForge {
         } else if confirm {
             let trimmed = self.mapping_view.split_dialog.target.trim().to_owned();
             if trimmed.is_empty() {
-                self.status = "请输入拆分后的目标字段名".into();
+                self.mapping_view.split_dialog.error = Some("请输入拆分后的目标字段名".into());
                 return;
             }
             if header_key(&trimmed) == header_key(&self.mapping_view.split_dialog.group_target) {
-                self.status = "请使用与当前目标不同的字段名".into();
+                self.mapping_view.split_dialog.error = Some("请使用与当前目标不同的字段名".into());
                 return;
             }
             let members = self.mapping_view.split_dialog.members.clone();
@@ -2062,6 +2192,187 @@ mod tests {
         assert!(
             labels.iter().any(|l| l.contains("改为「B」并排除原列")),
             "missing exclude button in {labels:?}"
+        );
+    }
+
+    #[test]
+    fn switching_pages_flushes_pending_draft_and_blocks_on_conflict() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        let directory = tempfile::tempdir().unwrap();
+        let a_path = directory.path().join("表1.csv");
+        let b_path = directory.path().join("表2.csv");
+        std::fs::write(&a_path, "A,B\n甲,1\n").unwrap();
+        std::fs::write(&b_path, "A,B\n2,乙\n").unwrap();
+        let tables = vec![
+            scan::scan_file(&a_path).unwrap().0.remove(0),
+            scan::scan_file(&b_path).unwrap().0.remove(0),
+        ];
+
+        struct SwitchHost {
+            app: SheetForge,
+            phase: u8,
+            fired: bool,
+            conflict_open: bool,
+        }
+        impl App for SwitchHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if !self.fired {
+                    self.fired = true;
+                    match self.phase {
+                        0 => {
+                            // Phase 0: non-conflicting draft should commit & switch to Output.
+                            self.app
+                                .mapping_view
+                                .target_drafts
+                                .insert(("a".into(), "a".into()), "姓名".into());
+                            self.app.switch_page(ui, Page::Output);
+                        }
+                        1 => {
+                            // Phase 1: conflicting per-source draft should block leaving Mapping & open conflict dialog.
+                            self.app.page = Page::Mapping;
+                            self.app
+                                .mapping_view
+                                .source_target_drafts
+                                .insert((1, 0), "B".into());
+                            self.app.switch_page(ui, Page::Output);
+                        }
+                        _ => {}
+                    }
+                }
+                self.conflict_open = ui.is_dialog_open("rename-conflict");
+            }
+        }
+
+        let mut app = SheetForge::default();
+        app.replace_workspace(tables, crate::model::MergeOptions::default());
+        app.page = Page::Mapping;
+
+        let mut host = SwitchHost {
+            app,
+            phase: 0,
+            fired: false,
+            conflict_open: false,
+        };
+        let mut target = Offscreen::new(960.0, 640.0, 1.0).unwrap();
+        let mut context = Context::new(Theme {
+            motion: 0.0,
+            ..Theme::light()
+        });
+
+        context.frame(&mut target, &mut host);
+        assert_eq!(host.app.page, Page::Output);
+        assert_eq!(host.app.sources[0].mappings[0].target_name, "姓名");
+        assert_eq!(host.app.sources[1].mappings[0].target_name, "姓名");
+        assert!(host.app.mapping_view.target_drafts.is_empty());
+
+        host.phase = 1;
+        host.fired = false;
+        context.frame(&mut target, &mut host);
+        assert_eq!(host.app.page, Page::Mapping);
+        assert!(host.conflict_open);
+    }
+
+    #[test]
+    fn rebuild_clears_stale_drafts_after_parent_rename_and_swap() {
+        let directory = tempfile::tempdir().unwrap();
+        let a_path = directory.path().join("表1.csv");
+        let b_path = directory.path().join("表2.csv");
+        std::fs::write(&a_path, "A,B\n甲,1\n").unwrap();
+        std::fs::write(&b_path, "A,B\n2,乙\n").unwrap();
+        let tables = vec![
+            scan::scan_file(&a_path).unwrap().0.remove(0),
+            scan::scan_file(&b_path).unwrap().0.remove(0),
+        ];
+
+        let mut app = SheetForge::default();
+        app.replace_workspace(tables, crate::model::MergeOptions::default());
+        app.mapping_view
+            .target_drafts
+            .insert(("a".into(), "a".into()), "旧草稿".into());
+        app.mapping_view
+            .source_target_drafts
+            .insert((1, 1), "B".into());
+
+        workspace::apply_rename_with_resolution(
+            &mut app.sources,
+            &mut app.options,
+            &[(1, 0)],
+            "B",
+            ConflictResolution::SwapTargets,
+        )
+        .unwrap();
+        app.refresh_plan();
+
+        assert!(app.mapping_view.target_drafts.is_empty());
+        assert!(app.mapping_view.source_target_drafts.is_empty());
+    }
+
+    #[test]
+    fn bulk_enable_skips_conflicting_excluded_columns_and_enables_safe_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("表2.csv");
+        std::fs::write(&path, "A,B,C\n1,2,3\n").unwrap();
+        let mut tables = vec![scan::scan_file(&path).unwrap().0.remove(0)];
+        // A -> B (enabled), B -> B (excluded), C -> C (excluded)
+        tables[0].mappings[0].target_name = "B".into();
+        tables[0].mappings[1].enabled = false;
+        tables[0].mappings[2].enabled = false;
+
+        let (enabled, skipped) =
+            workspace::enable_non_conflicting(&mut tables, &[(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(enabled, 1);
+        assert_eq!(skipped, 1);
+        assert!(tables[0].mappings[0].enabled);
+        assert!(!tables[0].mappings[1].enabled);
+        assert!(tables[0].mappings[2].enabled);
+    }
+
+    #[test]
+    fn split_field_dialog_shows_inline_validation_error_text() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        struct SplitHost {
+            app: SheetForge,
+            opened: bool,
+        }
+        impl App for SplitHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if !self.opened {
+                    self.opened = true;
+                    self.app.mapping_view.split_dialog = SplitDialogState {
+                        group_key: Some(("a".into(), "a".into())),
+                        group_name: "A".into(),
+                        group_target: "A".into(),
+                        members: vec![(0, 0)],
+                        target: String::new(),
+                        error: Some("请输入拆分后的目标字段名".into()),
+                    };
+                    ui.open_dialog("split-field");
+                }
+                self.app.mapping_dialogs(ui);
+            }
+        }
+
+        let mut host = SplitHost {
+            app: SheetForge::default(),
+            opened: false,
+        };
+        let mut target = Offscreen::new(960.0, 640.0, 1.0).unwrap();
+        let mut context = Context::new(Theme {
+            motion: 0.0,
+            ..Theme::light()
+        });
+        context.frame(&mut target, &mut host);
+        let texts: Vec<String> = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| node.value().or_else(|| node.label()).map(str::to_owned))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("请输入拆分后的目标字段名")),
+            "expected inline validation error inside split dialog, got {texts:?}"
         );
     }
 }
