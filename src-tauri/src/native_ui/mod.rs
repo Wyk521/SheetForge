@@ -480,6 +480,7 @@ impl SheetForge {
             "warnings",
             "errors",
             "split-field",
+            "rename-conflict",
         ]
         .iter()
         .any(|key| ui.is_dialog_open(*key))

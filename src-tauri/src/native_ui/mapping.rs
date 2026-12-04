@@ -1,5 +1,5 @@
 use super::{
-    workspace::{self, Change, Field, FieldGroup},
+    workspace::{self, Change, ConflictResolution, Field, FieldGroup, RenameConflictPlan},
     Page, SheetForge,
 };
 use crate::model::{header_key, MergeMode, SourceTable, TransformOp};
@@ -38,6 +38,17 @@ struct SplitDialogState {
     group_target: String,
     members: Vec<Field>,
     target: String,
+}
+
+#[derive(Default)]
+struct ConflictDialogState {
+    group_key: Option<GroupKey>,
+    members: Vec<Field>,
+    target: String,
+    preserve_expanded: bool,
+    clear_only_shared: bool,
+    clear_checked: bool,
+    plan: Option<RenameConflictPlan>,
 }
 
 enum MappingAction {
@@ -102,6 +113,7 @@ pub(super) struct MappingView {
     focused_group_input: Option<GroupKey>,
     focused_source_input: Option<Field>,
     split_dialog: SplitDialogState,
+    conflict_dialog: ConflictDialogState,
 }
 
 impl MappingView {
@@ -210,6 +222,7 @@ impl MappingView {
         self.focused_group_input = None;
         self.focused_source_input = None;
         self.split_dialog = SplitDialogState::default();
+        self.conflict_dialog = ConflictDialogState::default();
         self.rebuild_flat_rows();
     }
 }
@@ -672,13 +685,24 @@ impl SheetForge {
                                                         }
                                                     });
 
-                                                // Source count
+                                                // Source count (clickable to expand/collapse per-table details)
                                                 ui.row().w(58).items_center().children(|ui| {
-                                                    ui.badge(format_args!("{table_count} 张"))
+                                                    if ui
+                                                        .button(format_args!("{table_count} 张"))
+                                                        .variant(if expanded {
+                                                            ButtonVariant::Secondary
+                                                        } else {
+                                                            ButtonVariant::Outline
+                                                        })
+                                                        .small()
                                                         .tooltip(format_args!(
-                                                            "{table_count} 张表 · {} 个来源列",
+                                                            "{table_count} 张表 · {} 个来源列（点击展开按单表改名或开关）",
                                                             group.members.len()
-                                                        ));
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        toggle_expand = Some(key.clone());
+                                                    }
                                                 });
 
                                                 // Inline output order ↑ ↓
@@ -1209,24 +1233,7 @@ impl SheetForge {
                     return;
                 }
                 let was_expanded = self.mapping_view.expanded.contains(&key);
-                let new_key = (key.0.clone(), header_key(trimmed));
-                match workspace::apply_fields(
-                    &mut self.sources,
-                    &mut self.options,
-                    &members,
-                    Change::Rename(trimmed),
-                ) {
-                    Ok(()) => {
-                        self.error = None;
-                        if was_expanded {
-                            self.mapping_view.expanded.remove(&key);
-                            self.mapping_view.expanded.insert(new_key);
-                        }
-                        self.status = format!("已将目标字段改为「{trimmed}」");
-                        self.refresh_plan();
-                    }
-                    Err(error) => self.report_error(error.to_string()),
-                }
+                self.try_rename_fields(ui, Some(key), members, trimmed, was_expanded, false, false);
             }
             MappingAction::RenameMember {
                 group_key,
@@ -1240,22 +1247,15 @@ impl SheetForge {
                     return;
                 }
                 let changed_target = header_key(trimmed) != group_key.1;
-                match workspace::apply_fields(
-                    &mut self.sources,
-                    &mut self.options,
-                    &[field],
-                    Change::Rename(trimmed),
-                ) {
-                    Ok(()) => {
-                        self.error = None;
-                        if changed_target && self.mapping_view.only_shared {
-                            self.mapping_view.only_shared = false;
-                        }
-                        self.status = format!("已将该来源列目标改为「{trimmed}」");
-                        self.refresh_plan();
-                    }
-                    Err(error) => self.report_error(error.to_string()),
-                }
+                self.try_rename_fields(
+                    ui,
+                    Some(group_key),
+                    vec![field],
+                    trimmed,
+                    false,
+                    changed_target,
+                    false,
+                );
             }
             MappingAction::TransformGroup { members, transform } => {
                 match workspace::apply_fields(
@@ -1344,7 +1344,75 @@ impl SheetForge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_rename_fields(
+        &mut self,
+        ui: &mut Ui<'_>,
+        group_key: Option<GroupKey>,
+        members: Vec<Field>,
+        trimmed: &str,
+        preserve_expanded: bool,
+        clear_only_shared: bool,
+        clear_checked: bool,
+    ) -> bool {
+        match workspace::detect_rename_conflicts(&self.sources, &members, trimmed) {
+            Ok(plan) if !plan.conflicts.is_empty() => {
+                self.mapping_view.conflict_dialog = ConflictDialogState {
+                    group_key,
+                    members,
+                    target: trimmed.to_owned(),
+                    preserve_expanded,
+                    clear_only_shared,
+                    clear_checked,
+                    plan: Some(plan),
+                };
+                ui.open_dialog("rename-conflict");
+                false
+            }
+            Ok(_) => match workspace::apply_fields(
+                &mut self.sources,
+                &mut self.options,
+                &members,
+                Change::Rename(trimmed),
+            ) {
+                Ok(()) => {
+                    self.error = None;
+                    if let Some(key) = &group_key {
+                        if preserve_expanded {
+                            self.mapping_view.expanded.remove(key);
+                            self.mapping_view
+                                .expanded
+                                .insert((key.0.clone(), header_key(trimmed)));
+                        }
+                        if clear_checked {
+                            self.mapping_view.checked_sources.remove(key);
+                        }
+                    }
+                    if clear_only_shared && self.mapping_view.only_shared {
+                        self.mapping_view.only_shared = false;
+                    }
+                    self.status = format!("已将目标字段改为「{trimmed}」");
+                    self.refresh_plan();
+                    true
+                }
+                Err(error) => {
+                    self.report_error(error.to_string());
+                    false
+                }
+            },
+            Err(error) => {
+                self.report_error(error.to_string());
+                false
+            }
+        }
+    }
+
     pub(super) fn mapping_dialogs(&mut self, ui: &mut Ui<'_>) {
+        self.split_field_dialog(ui);
+        self.rename_conflict_dialog(ui);
+    }
+
+    fn split_field_dialog(&mut self, ui: &mut Ui<'_>) {
         if self.mapping_view.split_dialog.group_key.is_none() {
             return;
         }
@@ -1400,27 +1468,171 @@ impl SheetForge {
             }
             let members = self.mapping_view.split_dialog.members.clone();
             let group_key = self.mapping_view.split_dialog.group_key.clone();
-            match workspace::apply_fields(
+            self.mapping_view.split_dialog = SplitDialogState::default();
+            ui.close_dialog("split-field");
+            if self.try_rename_fields(ui, group_key, members.clone(), &trimmed, false, true, true) {
+                self.status = format!("已将 {} 个来源字段拆出为「{trimmed}」", members.len());
+            }
+        } else if !ui.is_dialog_open("split-field") {
+            self.mapping_view.split_dialog = SplitDialogState::default();
+        }
+    }
+
+    fn rename_conflict_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(plan) = self.mapping_view.conflict_dialog.plan.clone() else {
+            return;
+        };
+        let busy = self.is_busy();
+        let target = self.mapping_view.conflict_dialog.target.clone();
+        let table_count = plan
+            .conflicts
+            .iter()
+            .map(|c| c.table_index)
+            .collect::<HashSet<_>>()
+            .len();
+        let mut choice: Option<ConflictResolution> = None;
+        let mut cancel = false;
+
+        ui.dialog("rename-conflict")
+            .title("检测到同表字段重名")
+            .children(|ui| {
+                if plan.conflicts.len() == 1 {
+                    let c = &plan.conflicts[0];
+                    ui.text(format_args!(
+                        "「{}」的第 {} 列（源字段「{}」）当前已经映射到「{}」。",
+                        c.table_name, c.existing_column, c.existing_source_name, c.existing_target
+                    ))
+                    .text_sm();
+                } else {
+                    ui.text(format_args!(
+                        "有 {table_count} 张表已存在映射到「{target}」的启用列，请选择处理方式："
+                    ))
+                    .text_sm();
+                }
+
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(4)
+                    .bg_muted()
+                    .rounded(6)
+                    .children(|ui| {
+                        let shown = plan.conflicts.len().min(4);
+                        for conflict in &plan.conflicts[..shown] {
+                            let line = if plan.can_swap {
+                                format!(
+                                    "{}：第 {} 列「{}」→「{}」，同时第 {} 列「{}」→「{}」",
+                                    conflict.table_name,
+                                    conflict.source_column,
+                                    conflict.source_name,
+                                    target,
+                                    conflict.existing_column,
+                                    conflict.existing_source_name,
+                                    conflict.old_target,
+                                )
+                            } else {
+                                format!(
+                                    "{}：第 {} 列「{}」与第 {} 列「{}」冲突（目标均为「{}」）",
+                                    conflict.table_name,
+                                    conflict.source_column,
+                                    conflict.source_name,
+                                    conflict.existing_column,
+                                    conflict.existing_source_name,
+                                    target,
+                                )
+                            };
+                            ui.text(&line).text_sm().muted().truncate().tooltip(&line);
+                        }
+                        if plan.conflicts.len() > shown {
+                            ui.text(format_args!(
+                                "… 以及其余 {} 处同表冲突",
+                                plan.conflicts.len() - shown
+                            ))
+                            .text_sm()
+                            .muted();
+                        }
+                    });
+
+                if !plan.can_swap {
+                    ui.text("该表已有多个重复目标列，无法直接两两互换；可选择「排除原列」。")
+                        .text_sm()
+                        .muted();
+                }
+
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").ghost().clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .button(format_args!("改为「{target}」并排除原列"))
+                        .outline()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        choice = Some(ConflictResolution::ExcludeExisting);
+                    }
+                    if plan.can_swap
+                        && ui
+                            .button(if table_count > 1 {
+                                "批量互换目标名"
+                            } else {
+                                "直接互换目标名"
+                            })
+                            .primary()
+                            .disabled(busy)
+                            .clicked()
+                    {
+                        choice = Some(ConflictResolution::SwapTargets);
+                    }
+                });
+            });
+
+        if cancel {
+            ui.close_dialog("rename-conflict");
+            self.mapping_view.conflict_dialog = ConflictDialogState::default();
+        } else if let Some(resolution) = choice {
+            let state = std::mem::take(&mut self.mapping_view.conflict_dialog);
+            ui.close_dialog("rename-conflict");
+            match workspace::apply_rename_with_resolution(
                 &mut self.sources,
                 &mut self.options,
-                &members,
-                Change::Rename(&trimmed),
+                &state.members,
+                &state.target,
+                resolution,
             ) {
-                Ok(()) => {
+                Ok(resolved_count) => {
                     self.error = None;
-                    if let Some(key) = group_key {
-                        self.mapping_view.checked_sources.remove(&key);
+                    if let Some(key) = &state.group_key {
+                        if state.preserve_expanded {
+                            self.mapping_view.expanded.remove(key);
+                            self.mapping_view
+                                .expanded
+                                .insert((key.0.clone(), header_key(&state.target)));
+                        }
+                        if state.clear_checked {
+                            self.mapping_view.checked_sources.remove(key);
+                        }
                     }
-                    self.mapping_view.only_shared = false;
-                    self.mapping_view.split_dialog = SplitDialogState::default();
-                    self.status = format!("已将 {} 个来源字段拆出为「{trimmed}」", members.len());
-                    ui.close_dialog("split-field");
+                    if state.clear_only_shared && self.mapping_view.only_shared {
+                        self.mapping_view.only_shared = false;
+                    }
+                    self.status = match resolution {
+                        ConflictResolution::SwapTargets => {
+                            format!("已完成 {resolved_count} 组同表目标字段互换")
+                        }
+                        ConflictResolution::ExcludeExisting => {
+                            format!(
+                                "已改为「{}」，并自动排除 {resolved_count} 个原重名列",
+                                state.target
+                            )
+                        }
+                    };
                     self.refresh_plan();
                 }
                 Err(error) => self.report_error(error.to_string()),
             }
-        } else if !ui.is_dialog_open("split-field") {
-            self.mapping_view.split_dialog = SplitDialogState::default();
+        } else if !ui.is_dialog_open("rename-conflict") {
+            self.mapping_view.conflict_dialog = ConflictDialogState::default();
         }
     }
 
@@ -1726,5 +1938,130 @@ mod tests {
             .iter()
             .any(|(label, toggled)| label.contains("b.csv")
                 && *toggled == Some(cpui::accesskit::Toggled::False)));
+    }
+
+    #[test]
+    fn swapping_reversed_ab_columns_aligns_merged_preview_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let a_path = directory.path().join("表1.csv");
+        let b_path = directory.path().join("表2.csv");
+        std::fs::write(&a_path, "A,B\n张三,1380000\n").unwrap();
+        std::fs::write(&b_path, "A,B\n1390000,李四\n").unwrap();
+        let mut tables = vec![
+            scan::scan_file(&a_path).unwrap().0.remove(0),
+            scan::scan_file(&b_path).unwrap().0.remove(0),
+        ];
+        let mut options = crate::model::MergeOptions::default();
+
+        let plan = workspace::detect_rename_conflicts(&tables, &[(1, 0)], "B").unwrap();
+        assert!(plan.can_swap);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].existing_field, (1, 1));
+
+        let resolved = workspace::apply_rename_with_resolution(
+            &mut tables,
+            &mut options,
+            &[(1, 0)],
+            "B",
+            ConflictResolution::SwapTargets,
+        )
+        .unwrap();
+        assert_eq!(resolved, 1);
+        assert_eq!(tables[1].mappings[0].target_name, "B");
+        assert_eq!(tables[1].mappings[1].target_name, "A");
+
+        let preview = crate::inspect::preview_merged(&tables, &options, 5).unwrap();
+        assert_eq!(preview.headers, ["A", "B"]);
+        assert_eq!(preview.groups[0].rows, [["张三", "1380000"]]);
+        assert_eq!(preview.groups[1].rows, [["李四", "1390000"]]);
+    }
+
+    #[test]
+    fn excluding_conflicting_column_disables_old_target_and_keeps_renamed_column() {
+        let directory = tempfile::tempdir().unwrap();
+        let b_path = directory.path().join("表2.csv");
+        std::fs::write(&b_path, "A,B\n1390000,李四\n").unwrap();
+        let mut tables = vec![scan::scan_file(&b_path).unwrap().0.remove(0)];
+        let mut options = crate::model::MergeOptions::default();
+
+        let resolved = workspace::apply_rename_with_resolution(
+            &mut tables,
+            &mut options,
+            &[(0, 0)],
+            "B",
+            ConflictResolution::ExcludeExisting,
+        )
+        .unwrap();
+        assert_eq!(resolved, 1);
+        assert_eq!(tables[0].mappings[0].target_name, "B");
+        assert!(tables[0].mappings[0].enabled);
+        assert!(!tables[0].mappings[1].enabled);
+    }
+
+    #[test]
+    fn rename_conflict_dialog_renders_swap_and_exclude_buttons() {
+        use cpui::{App, Context, Offscreen, Theme};
+
+        let directory = tempfile::tempdir().unwrap();
+        let a_path = directory.path().join("表1.csv");
+        let b_path = directory.path().join("表2.csv");
+        std::fs::write(&a_path, "A,B\n张三,1380000\n").unwrap();
+        std::fs::write(&b_path, "A,B\n1390000,李四\n").unwrap();
+        let tables = vec![
+            scan::scan_file(&a_path).unwrap().0.remove(0),
+            scan::scan_file(&b_path).unwrap().0.remove(0),
+        ];
+
+        let mut app = SheetForge::default();
+        app.replace_workspace(tables, crate::model::MergeOptions::default());
+        app.page = Page::Mapping;
+
+        struct Host {
+            app: SheetForge,
+            triggered: bool,
+        }
+        impl App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if !self.triggered {
+                    self.triggered = true;
+                    let key = ("a".to_owned(), "a".to_owned());
+                    self.app.try_rename_fields(
+                        ui,
+                        Some(key),
+                        vec![(1, 0)],
+                        "B",
+                        false,
+                        true,
+                        false,
+                    );
+                }
+                self.app.mapping_dialogs(ui);
+            }
+        }
+
+        let mut host = Host {
+            app,
+            triggered: false,
+        };
+        let mut target = Offscreen::new(960.0, 640.0, 1.0).unwrap();
+        let mut context = Context::new(Theme {
+            motion: 0.0,
+            ..Theme::light()
+        });
+        context.frame(&mut target, &mut host);
+        let labels: Vec<String> = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.contains("直接互换目标名")),
+            "missing swap button in {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("改为「B」并排除原列")),
+            "missing exclude button in {labels:?}"
+        );
     }
 }

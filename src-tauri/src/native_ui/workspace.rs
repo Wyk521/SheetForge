@@ -66,6 +66,207 @@ impl<'a> Change<'a> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RenameConflict {
+    pub table_index: usize,
+    pub table_name: String,
+    pub source_field: Field,
+    pub source_column: usize,
+    pub source_name: String,
+    pub old_target: String,
+    pub existing_field: Field,
+    pub existing_column: usize,
+    pub existing_source_name: String,
+    pub existing_target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RenameConflictPlan {
+    pub conflicts: Vec<RenameConflict>,
+    pub can_swap: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConflictResolution {
+    SwapTargets,
+    ExcludeExisting,
+}
+
+pub(super) fn detect_rename_conflicts(
+    tables: &[SourceTable],
+    members: &[Field],
+    target: &str,
+) -> Result<RenameConflictPlan> {
+    let target = target.trim();
+    let target_key = header_key(target);
+    if target_key.is_empty() {
+        bail!("目标字段名不能为空");
+    }
+
+    let by_table = members.iter().fold(
+        BTreeMap::<usize, Vec<usize>>::new(),
+        |mut grouped, &(table, field)| {
+            let entry = grouped.entry(table).or_default();
+            if !entry.contains(&field) {
+                entry.push(field);
+            }
+            grouped
+        },
+    );
+
+    let mut conflicts = Vec::new();
+    let mut can_swap = true;
+
+    for (&table_index, fields) in &by_table {
+        let table = &tables[table_index];
+        let enabled_editing: Vec<usize> = fields
+            .iter()
+            .copied()
+            .filter(|&index| table.mappings[index].enabled)
+            .collect();
+        if enabled_editing.len() > 1 {
+            bail!("{} 中已有另一列映射到「{}」", table.display_name(), target);
+        }
+        let Some(&source_index_in_table) = enabled_editing.first() else {
+            continue;
+        };
+        let source_mapping = &table.mappings[source_index_in_table];
+        let old_target = source_mapping.target_name.trim().to_owned();
+        let old_key = header_key(&old_target);
+        if old_key == target_key {
+            continue;
+        }
+
+        let existing_matches: Vec<usize> = table
+            .mappings
+            .iter()
+            .enumerate()
+            .filter(|(index, mapping)| {
+                *index != source_index_in_table
+                    && mapping.enabled
+                    && header_key(&mapping.target_name) == target_key
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        if existing_matches.is_empty() {
+            continue;
+        }
+        if existing_matches.len() > 1 || old_key.is_empty() {
+            can_swap = false;
+        } else {
+            // Check whether swapping `existing -> old_target` would collide with a third column.
+            let existing_idx = existing_matches[0];
+            let third_collision = table.mappings.iter().enumerate().any(|(index, mapping)| {
+                index != source_index_in_table
+                    && index != existing_idx
+                    && mapping.enabled
+                    && header_key(&mapping.target_name) == old_key
+            });
+            if third_collision {
+                can_swap = false;
+            }
+        }
+
+        for existing_idx in existing_matches {
+            let existing = &table.mappings[existing_idx];
+            conflicts.push(RenameConflict {
+                table_index,
+                table_name: table.display_name(),
+                source_field: (table_index, source_index_in_table),
+                source_column: source_mapping.source_index + 1,
+                source_name: source_mapping.source_name.clone(),
+                old_target: old_target.clone(),
+                existing_field: (table_index, existing_idx),
+                existing_column: existing.source_index + 1,
+                existing_source_name: existing.source_name.clone(),
+                existing_target: existing.target_name.clone(),
+            });
+        }
+    }
+
+    if conflicts.is_empty() {
+        can_swap = false;
+    }
+
+    Ok(RenameConflictPlan {
+        conflicts,
+        can_swap,
+    })
+}
+
+pub(super) fn apply_rename_with_resolution(
+    tables: &mut [SourceTable],
+    options: &mut MergeOptions,
+    members: &[Field],
+    target: &str,
+    resolution: ConflictResolution,
+) -> Result<usize> {
+    let target = target.trim();
+    let plan = detect_rename_conflicts(tables, members, target)?;
+    if plan.conflicts.is_empty() {
+        apply_fields(tables, options, members, Change::Rename(target))?;
+        return Ok(0);
+    }
+    if resolution == ConflictResolution::SwapTargets && !plan.can_swap {
+        bail!("当前冲突包含多列重复目标，无法直接互换，请选择「排除原列」或先单独处理冲突列");
+    }
+
+    let mut renamed: HashMap<String, Vec<String>> = HashMap::new();
+    let mut record_rename = |old_name: &str, new_name: &str| {
+        let old_key = header_key(old_name);
+        let new_key = header_key(new_name);
+        if old_key != new_key {
+            let targets = renamed.entry(old_key).or_default();
+            if !targets.iter().any(|name| header_key(name) == new_key) {
+                targets.push(new_name.to_owned());
+            }
+        }
+    };
+
+    match resolution {
+        ConflictResolution::SwapTargets => {
+            for conflict in &plan.conflicts {
+                let (table, existing_idx) = conflict.existing_field;
+                let mapping = &mut tables[table].mappings[existing_idx];
+                record_rename(&mapping.target_name, &conflict.old_target);
+                mapping.target_name = conflict.old_target.clone();
+            }
+        }
+        ConflictResolution::ExcludeExisting => {
+            for conflict in &plan.conflicts {
+                let (table, existing_idx) = conflict.existing_field;
+                tables[table].mappings[existing_idx].enabled = false;
+            }
+        }
+    }
+
+    for &(table, field) in members {
+        let mapping = &mut tables[table].mappings[field];
+        record_rename(&mapping.target_name, target);
+        mapping.target_name = target.to_owned();
+    }
+
+    if !renamed.is_empty() {
+        let active: HashSet<_> = build_output_plan(tables, options)
+            .headers
+            .iter()
+            .map(|name| header_key(name))
+            .collect();
+        let filter_key = header_key(&options.filter_column);
+        if !active.contains(&filter_key) {
+            if let Some([next_target]) = renamed.get(&filter_key).map(Vec::as_slice) {
+                if active.contains(&header_key(next_target)) {
+                    options.filter_column = next_target.clone();
+                }
+            }
+        }
+        update_output_order(options, &renamed, &active);
+    }
+
+    Ok(plan.conflicts.len())
+}
+
 pub(super) fn apply_fields(
     tables: &mut [SourceTable],
     options: &mut MergeOptions,
