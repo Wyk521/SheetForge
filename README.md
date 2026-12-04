@@ -1,114 +1,114 @@
-# 表格合并
+# SheetForge · 表格合并
 
-## CPUI 原生界面分支
+一个面向 Windows 的本地高性能桌面工具，用来批量整理、合并 Excel / CSV 数据，并把同一份处理结果导出为 XLSX 或高速导入 PostgreSQL。
 
-`codex/cpui-ui` 分支提供 Rust + CPUI 桌面界面，复用现有表格处理、Excel 导出和 PostgreSQL 导入引擎。数据源、合并规则、预览与输出各有独立页面，JSON 合并方案与既有版本兼容。
-
-在 Windows 或 macOS 上运行 CPUI 版：
-
-```sh
-cargo run --manifest-path src-tauri/Cargo.toml --locked --no-default-features --features cpui-ui
-```
-
-在 [Build SheetForge CPUI](https://github.com/Wyk521/SheetForge/actions/workflows/build-cpui.yml?query=branch%3Acodex%2Fcpui-ui) 的对应分支构建中下载 Windows x64 便携版和 SHA-256 校验值。CPUI 版在「关于 SheetForge」中提供构建入口，使用分支构建包手动更新。
-
-以下为稳定版的功能和构建说明。
-
-一个面向 Windows 的本地桌面工具，用来批量整理、合并 Excel / CSV 数据，并把同一份处理结果导出为 XLSX 或高速导入 PostgreSQL。界面使用 Vue 3 + Tauri，数据处理与数据库 COPY 使用 Rust；不依赖 Python，表格内容不会上传。
+自 `v0.8.0` 起，主分支采用纯 Rust + [CPUI](https://cpui.io) 原生界面（CPU 软件渲染、无 WebView / Node.js 运行时开销，单文件绿色便携、低延迟、启动即用）；表格内容始终仅在本机处理，不依赖 Python，不上传数据。
 
 ## 下载 Windows 成品
 
-从 [Releases](https://github.com/Wyk521/SheetForge/releases/latest) 下载：
+从 [Releases](https://github.com/Wyk521/SheetForge/releases/latest) 直接下载（非 zip 压缩包）：
 
-- `SheetForge.exe`：绿色单文件版，直接运行，不需要安装。
-- `SHA256SUMS.txt`：程序的 SHA-256 校验值。
+- `SheetForge.exe`：单文件便携版，双击直接运行，无需安装。
+- `SHA256SUMS.txt`：可执行文件的 SHA-256 校验值。
 
-## 已实现功能
+应用启动时会在后台静默检查更新镜像（也可在「关于 → 检查更新」手动触发），发现新版本后支持在应用内流式下载、校验 SHA-256 并自动替换重启；若新版本启动失败会自动回滚旧版本。
 
-- 递归扫描文件夹，也支持一次选择多个文件。
-- 读取 `.xlsx`、`.xlsm`、`.xls`、`.xlsb`、`.ods`、`.csv`、`.tsv`。
-- 一个工作簿中的每个非空 Sheet 都可单独勾选。
-- 自动检查前 20 行并推荐表头；每张表可设置表头开始行，多行表头还可设置占用行数（1–3 行），修改后自动刷新字段与预览。
-- 两种处理方式，依次为：
-  - **修正表头**：为写错或含义相同的列填写统一目标列名；同名字段可展开查看来源，按来源单独改名，或勾选多个来源「拆出并改名」。拆分后各组独立编辑，也可改回同一目标名重新归并；支持搜索、多表筛选和输出顺序调整。
-  - **列名交集**：只保留每张已选表都存在的列。
-- 支持字段去空格、大小写转换、条件筛选、整行去重、输出列排序；大量字段按页展示，搜索覆盖全部字段。
-- 大表去重超过内存预算后自动使用本机临时索引，保持精确去重，任务结束或取消后清理。
-- 支持在数据源列表或字段映射中直接弹窗预览源表；首次在后台按需读取，重复打开复用前 30 行缓存，可手动刷新；宽表只渲染可见行列。也支持查看合并结果，以及字段差异、疑似错拼、空表头、输出规模等合并前检查。
-- 支持保存和打开 JSON 合并方案；数据源按工作簿分组、可搜索和折叠。
-- 支持从资源管理器拖放文件（取决于系统提供的拖放数据格式）。
-- 可追加“来源文件”和“来源工作表”两列，方便追溯。
-- 超过 XLSX 的 1,048,576 行限制时，自动创建 `合并结果_002`、`合并结果_003` 等 Sheet；每个 Sheet 都保留表头。
-- CSV 通过多行一致性识别逗号、Tab、分号、竖线分隔，兼容引号字段、UTF-8 与常见 GBK 中文文件；大型 CSV 用采样估算行数，避免合并前重复完整扫描。
-- 合并在后台执行，界面实时显示进度并可取消。
-- 输出区域可在两种目标间直接切换：
-  - **Excel 文件**：保持原有恒定内存 XLSX 写出与超限自动拆 Sheet。
-  - **PostgreSQL**：把完成表头修正或列名交集、清洗、去重后的同一行流导入数据库。
-- PostgreSQL 功能复用 `pg-table-importer` 的连接与导入核心：连接配置增删改选、系统凭据管理器、SSL、中文/超长字段名映射、`abort/append/truncate/replace`、二进制/文本 COPY、事务回滚、`COPY FREEZE`、持久表/UNLOGGED 表和快速提交。
-- 数据库密码绝不写入 TOML 或合并方案；勾选记住密码时只保存到 Windows Credential Manager，并与 `pg-table-importer` CLI 共用连接配置。
-- XLSX 写出使用恒定内存模式；同一工作簿的多个 Sheet 会复用一次打开，文件扫描最多 4 路并行。
-- 设置保存在 `%APPDATA%\表格合并`，错误和合并记录可在“关于 → 查看日志”打开。
-- “关于”中可主动检查 GitHub 新版本；除此之外软件不会联网，表格内容始终仅在本机处理。
+## 核心功能
 
-## 直接构建 Windows 版本
+### 1. 数据源管理（`01 数据源`）
+- 支持递归扫描文件夹、一次选择多个文件，以及从资源管理器直接拖放文件或文件夹；支持快捷打开最近使用过的文件夹与方案。
+- 原生系统文件/文件夹选择对话框，支持直接粘贴或输入目录路径。
+- 读取 `.xlsx`、`.xlsm`、`.xls`、`.xlsb`、`.ods`、`.csv`、`.tsv`，一个工作簿中的每个非空 Sheet 均可独立勾选。
+- 自动检测前 20 行并推荐表头行；每张表支持行内直接调整「表头开始行」与多行表头「占用行数（1–3 行）」，并支持一键将首张表的表头设置统一应用到整簿。
+- 数据源按工作簿分组，支持搜索、折叠与批量勾选/取消匹配项。
 
-在 Windows 10/11 上安装 [Rust](https://rustup.rs/) 后，右键用 PowerShell 运行：
+### 2. 合并规则与字段整理（`02 合并规则`）
+- 两种合并方式直接切换：
+  - **修正表头**：全宽单表直出，每行直接提供 **保留/排除滑动开关**（支持全部保留、部分启用、已排除状态一眼区分与快速筛选）、行内目标字段改名、输出顺序 `↑/↓` 调序、字段清洗下拉（去空格 / 转大写 / 转小写）与一键恢复默认。
+  - **列名交集**：仅保留所有已选表共同拥有的列，并支持调整输出列顺序。
+- **展开单表细调与拆出改名**：点击行首箭头或「来源张数」按钮即可原地展开该字段对应的每张来源表，支持单列独立开关、单列单独改名、勾选多张表「拆出并改名」以及一键预览源表。
+- **同表重名冲突一键互换**：当某张表的两列内容写反（例如 `A`、`B` 两列内容相反）需要直接改名对调时，系统自动识别同表冲突并弹窗提供 **「直接互换目标名」**（单表或批量）与 **「改为新名称并排除原列」**，无需手动借助临时列名中转。
+- 支持一键「全部保留」（自动跳过同表冲突列）、「全部排除」与「重置顺序」。
+- 支持附加「来源文件」「来源工作表」追溯列、按指定字段包含/排除行筛选、整行精确去重（大表超过内存预算时自动切换本机临时索引，任务结束或取消后自动清理）。
+- 支持保存和打开 JSON 合并方案（与既有版本方案格式兼容）。
 
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\build-windows.ps1
-```
+### 3. 预览、检查与输出（`03 输出预览` + 常驻底栏）
+- **低延迟 2D 虚拟化预览网格**：源表预览（前 30 行缓存，可手动刷新）与合并结果样本预览（每表前 5 行）均采用自绘二维虚拟化画布，宽表仅渲染可见行列，静止零重绘；支持冻结 `#` 行号列与顶部表头、拖拽横纵滚动条、`Shift + 滚轮` 横向滚动、方向键导航与选中单元格全文查看 / `Ctrl+C` 一键复制。
+- **合并前检查报告**：展示字段差异、疑似错拼、空表头、缺失筛选字段与输出规模限制，支持导出文本报告。
+- **双目标常驻底栏**：随时切换输出到 **Excel 文件** 或 **PostgreSQL**：
+  - **Excel 文件**：恒定内存流式写入，超过 `1,048,576` 行自动拆分为 `合并结果_002`、`合并结果_003` 等 Sheet（均保留表头）；完成后支持一键「打开结果」和「在文件夹中显示」（Windows 资源管理器直接高亮定位文件）。
+  - **PostgreSQL**：内置 `pg-table-importer` 核心，支持多连接管理、系统凭据管理器保存密码、SSL、中文/超长字段名映射、`abort / append / truncate / replace` 策略、二进制/文本 COPY、事务回滚、`COPY FREEZE`、持久表/UNLOGGED 表与快速模式。密码绝不写入配置文件或合并方案。
+- **常用快捷键**：`Ctrl+O` 添加文件、`Ctrl+S` 保存方案、`Ctrl+L` 打开方案、`Ctrl+C` 在预览表格中复制当前单元格。
 
-构建完成后：
+## 使用流程
 
-- 可执行文件：`target\release\SheetForge.exe`
-- 可直接分发的程序：`dist\SheetForge.exe`
-
-也可以把项目推到 GitHub，打开 **Actions → Build Windows**，运行后下载构建产物。
-
-## 使用方法
-
-1. 选择一个文件夹或多个表格文件。选择文件夹时会递归扫描全部子目录。
-2. 在数据表列表中取消不需要的 Sheet；若表头不在第一行，调整“开始行”；只有跨多行的复合表头才需要调整“占用行数”。
-3. 在“合并规则”选择修正表头或列名交集，并按需要设置筛选、去重、清洗和输出顺序。
-4. 在数据源列表或字段映射中随时预览源表；在“输出预览”按来源表查看前 5 行样本和检查报告。
-5. 在底部选择输出到“Excel 文件”或“PostgreSQL”。数据库模式先配置连接、schema、目标表和表存在策略；点击开始后软件会再次执行阻断性检查，对清空/重建表再次确认。
+1. **导入表格**：点击「选择文件夹」「选择多个文件」或直接把文件拖入窗口；在列表中勾选要合并的工作表，如有标题行可直接在行内修改表头开始行。
+2. **调整规则**（可选）：切换到「02 合并规则」，用开关控制字段保留/排除，直接在框里统一改名或展开按单表改名（撞名可直接互换），按需开启去重、筛选与来源列。
+3. **预览与导出**：切换到「03 输出预览」核对样本和检查报告，或直接在底部选择 Excel 路径 / PostgreSQL 目标，点击 **「开始合并」**。
 
 ## 合并规则细节
 
 - 自动匹配会去除表头首尾空格，并忽略英文大小写。
-- 空表头会命名为 `未命名列1`；重复表头会自动添加 `_2`、`_3`。
-- 手动模式中，如果同一张表有多个源列映射到同一目标列，会取该行第一个非空值。
-- Excel 公式读取的是工作簿中保存的计算结果，不会把原公式复制到输出文件。
-- 输出只包含单元格值，不复制原文件的样式、图片、图表、批注或宏。
+- 空表头自动命名为 `未命名列1`；同表重复表头自动追加 `_2`、`_3`。
+- 手动模式中，若同一张表有多个启用列指向同一目标列，会拦截提示并提供互换或排除选项；底层读取若遇到同目标列，取该行第一个非空值。
+- Excel 公式读取工作簿中保存的计算结果，不复制原公式；输出只包含单元格值，不复制样式、图片、图表、批注或宏。
+- CSV 自动识别逗号、Tab、分号、竖线分隔符，兼容引号多行字段、UTF-8 与常见 GBK 中文文件；大文件采用采样估算行数，避免合并前重复扫描。
+
+## 从源码构建与测试
+
+仅需安装稳定版 [Rust](https://rustup.rs/)（默认启用 `cpui-ui` 特性，无需 Node.js）：
+
+```powershell
+cd src-tauri
+
+# 运行格式化、静态检查与全部测试（含离屏 UI 测试与自动更新回滚测试）
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+
+# 构建 Windows 便携版（产物位于 target\release\SheetForge.exe）
+cargo build --locked --release
+```
+
+- 真实 PostgreSQL 17 集成测试与性能测试说明见 [测试说明](tests/README.md)。
+- 推送到 `main` 后，GitHub Actions（[build-windows.yml](.github/workflows/build-windows.yml)）会先运行 Linux PostgreSQL 集成测试，再在 Windows 上完成检查、编译、SHA-256 计算、构建来源证明，并将 `SheetForge.exe` 与 `SHA256SUMS.txt` 直接发布到 GitHub Releases。
+- 如需兼容旧版 Tauri + Vue 界面，仍可通过 `--no-default-features --features legacy-ui` 构建。
 
 ## 项目结构
 
 ```text
-src/
-  views/              数据源、合并规则、预览与检查
-  components/         底部目标切换、数据库设置、标题栏等组件
-  native.ts          类型化 Tauri 命令与事件契约
-  stores/merge.ts     保持页面接口的 Pinia 组装入口
-  stores/merge/       更新、数据库、数据源、映射、预览、方案、任务协调
-src-tauri/src/
-  scan.rs / scan/     兼容入口；发现、格式、CSV、工作簿、标记表格、表头、后台任务
-  model.rs            合并、清洗和字段映射模型
-  inspect.rs          源数据/结果预览和检查报告
-  merge.rs / merge/   统一行流；行映射与清洗、XLSX 适配器、后台事件
-  database.rs         配置、凭据和事件的应用边界
-  database/engine.rs  独立 PostgreSQL 导入核心，接收连接、取消标志和进度回调
-  pg_import/          已融合的连接/凭据/目标表/字段映射/COPY 核心
-  commands.rs         Tauri 命令入口与后台任务状态
+src-tauri/
+  build.rs / build_icon.rs   Windows 图标资源编译与嵌入（兼容 MSVC / MinGW）
+  src/
+    main.rs                  应用入口（默认启动 CPUI 原生界面）
+    native_ui/
+      mod.rs                 主壳层、三步顶栏、常驻输出底栏、自动更新弹窗与快捷键
+      sources.rs             01 数据源：工作簿分组、表头行内编辑、源表预览
+      mapping.rs             02 合并规则：开关字段表、展开单表调整、冲突互换弹窗
+      output.rs              03 输出预览：合并样本、检查报告、PostgreSQL 配置与导出
+      grid.rs                基于 cpui custom_area 的低延迟 2D 虚拟化表格画布
+      workspace.rs           字段分组、改名冲突检测、目标互换与批量保留核心逻辑
+      jobs.rs                后台工作线程、原生文件对话框（rfd）与进度通信
+      tests.rs               原生界面与导出流水线测试
+    scan.rs / scan/          文件发现、CSV/XLSX/ODS/HTML 解析、表头推荐
+    model.rs                 合并选项、字段映射与输出计划模型
+    inspect.rs               源数据/合并预览与合并前检查
+    merge.rs / merge/        统一行流、清洗、筛选、精确去重与恒定内存 XLSX 写出
+    database.rs / database/  PostgreSQL 连接管理与导入引擎
+    pg_import/               PostgreSQL COPY 协议与系统凭据核心
+    updater.rs               便携版自动更新：镜像清单校验、下载、热替换与失败回滚
+    config.rs                本地配置、JSON 方案读写与日志记录
+deploy/nb/                   更新镜像同步脚本、systemd 定时器与 Nginx 配置
+src/                         遗留 Vue 3 前端（仅在 legacy-ui 特性下使用）
 ```
 
-## 开发与测试
+## 隐私与安全
 
-使用 Node.js 22 和稳定版 Rust。运行 `npm ci`、`npm test`、`npm run build`；Rust 检查、真实 PostgreSQL 17 测试和性能复测方法见 [测试说明](tests/README.md)。Windows 发布依赖 Linux 数据库集成作业通过，PR 也执行前端、Rust 和原生更新测试。
-
-## 隐私与兼容性
-
-所有表格处理都在本机完成，文件内容不会上传。数据库模式只连接用户明确配置的 PostgreSQL 地址；除此之外，只有用户主动点击“检查更新”时程序才会请求 GitHub Releases API。每个发布文件都带 SHA-256 校验值和 GitHub 构建来源证明；工作流也预留了 Authenticode 证书签名步骤，配置 `WINDOWS_CERTIFICATE_BASE64` 与 `WINDOWS_CERTIFICATE_PASSWORD` 后会自动签名。
+- 所有表格读取、清洗、合并与预览都在本机完成，文件内容绝不上传。
+- 数据库模式仅连接用户明确配置的 PostgreSQL 服务器；密码仅在用户勾选保存时写入系统凭据管理器（Windows Credential Manager）。
+- 联网行为仅限于连接更新镜像检查/下载签名校验后的新版程序（校验固定前缀地址、文件大小与 SHA-256）。
+- 设置与日志保存在 `%APPDATA%\表格合并`，可在「关于 → 查看日志」中直接打开。
+- 发布工作流支持构建来源证明（GitHub Build Provenance Attestation），并预留了 Authenticode 代码签名步骤（配置 `WINDOWS_CERTIFICATE_BASE64` 与 `WINDOWS_CERTIFICATE_PASSWORD` 后自动签名）。
 
 ## License
 
