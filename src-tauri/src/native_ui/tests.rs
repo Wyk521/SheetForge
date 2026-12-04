@@ -1,6 +1,8 @@
 use super::{
     jobs::{self, Completed, Destination, Job, Output},
+    merge_warnings,
     workspace::{self, Change},
+    JobKind, SheetForge,
 };
 use crate::{
     model::{build_output_plan, MergeOptions, SourceTable},
@@ -181,6 +183,83 @@ fn restoring_a_field_validates_conflicts_and_restores_all_defaults() {
         tables[0].mappings[0].transform,
         crate::model::TransformOp::None
     );
+}
+
+#[test]
+fn replace_workspace_resets_output_path_and_transient_state() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let table_b = table(dir_b.path(), "b.csv", "姓名,金额\n乙,200\n");
+
+    let mut app = SheetForge::default();
+    app.output_view.path = Some(dir_a.path().join("合并结果.xlsx"));
+    app.output_view.show_checks = true;
+    app.error = Some("旧错误".into());
+    app.confirmation = Some(Destination::Excel {
+        path: dir_a.path().join("旧输出.xlsx"),
+        overwrite: false,
+    });
+
+    app.replace_workspace(vec![table_b], MergeOptions::default());
+    assert_eq!(
+        app.output_view.path,
+        Some(dir_b.path().join("合并结果.xlsx"))
+    );
+    assert!(!app.output_view.show_checks);
+    assert!(app.confirmation.is_none());
+    assert!(app.error.is_none());
+}
+
+#[test]
+fn read_sources_deduplicates_overlapping_folder_and_file_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("dup.csv");
+    fs::write(&file, "金额\n100\n").unwrap();
+
+    let job = Job::start(Waker::new(|| {}), {
+        let dir = directory.path().to_path_buf();
+        let file = file.clone();
+        move |worker| jobs::read_sources(vec![dir, file], worker)
+    });
+    match wait(job).unwrap() {
+        Completed::Scan(tables, _, _) => assert_eq!(tables.len(), 1),
+        _ => panic!("expected Completed::Scan"),
+    }
+}
+
+#[test]
+fn merge_warnings_preserves_existing_without_duplicates() {
+    let mut warnings = vec!["表A 编码异常".to_owned()];
+    merge_warnings(
+        &mut warnings,
+        vec!["表A 编码异常".to_owned(), "表B 表头为空".to_owned()],
+    );
+    assert_eq!(warnings, ["表A 编码异常", "表B 表头为空"]);
+}
+
+#[test]
+fn runtime_is_reused_across_calls() {
+    let first = jobs::runtime().unwrap();
+    let second = jobs::runtime().unwrap();
+    assert!(std::ptr::eq(first, second));
+}
+
+#[test]
+fn close_requested_blocks_write_and_export_jobs() {
+    use cpui::App;
+
+    let mut app = SheetForge::default();
+    let window = cpui::Window::named("main");
+    app.job_kind = JobKind::Write;
+    assert!(!app.close_requested(window));
+    assert!(app.status.contains("保存"));
+
+    app.job_kind = JobKind::Export;
+    assert!(!app.close_requested(window));
+    assert!(app.status.contains("输出"));
+
+    app.job_kind = JobKind::Idle;
+    assert!(app.close_requested(window));
 }
 
 fn wait(job: Job<Completed>) -> anyhow::Result<Completed> {

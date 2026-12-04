@@ -70,6 +70,15 @@ enum Page {
     Output,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum JobKind {
+    #[default]
+    Idle,
+    Read,
+    Write,
+    Export,
+}
+
 #[derive(Default)]
 struct SheetForge {
     page: Page,
@@ -86,7 +95,7 @@ struct SheetForge {
     warnings: Vec<String>,
     confirmation: Option<Destination>,
     job: Option<Job<Completed>>,
-    exporting: bool,
+    job_kind: JobKind,
     cancelling: bool,
     progress: f32,
     status: String,
@@ -102,11 +111,31 @@ impl SheetForge {
         label: &str,
         work: impl FnOnce(&jobs::Worker) -> anyhow::Result<Completed> + Send + 'static,
     ) {
+        self.start_with_kind(ui, JobKind::Read, label, work);
+    }
+
+    fn start_write(
+        &mut self,
+        ui: &mut Ui<'_>,
+        label: &str,
+        work: impl FnOnce(&jobs::Worker) -> anyhow::Result<Completed> + Send + 'static,
+    ) {
+        self.start_with_kind(ui, JobKind::Write, label, work);
+    }
+
+    fn start_with_kind(
+        &mut self,
+        ui: &mut Ui<'_>,
+        kind: JobKind,
+        label: &str,
+        work: impl FnOnce(&jobs::Worker) -> anyhow::Result<Completed> + Send + 'static,
+    ) {
         if self.job.is_none() {
             config::append_log(&format!("开始后台任务：{label}"));
             self.status = label.into();
             self.error = None;
             self.progress = 0.0;
+            self.job_kind = kind;
             self.job = Some(Job::start(ui.waker(), work));
         }
     }
@@ -124,7 +153,7 @@ impl SheetForge {
         };
         config::append_log(&format!("后台任务完成：{}", self.status));
         self.job = None;
-        self.exporting = false;
+        self.job_kind = JobKind::Idle;
         self.cancelling = false;
         self.status.clear();
         match result {
@@ -146,7 +175,11 @@ impl SheetForge {
                     }),
                 );
                 config::append_log(&format!("数据源现有 {} 张表", self.sources.len()));
-                self.warnings = warnings;
+                if old_count == 0 {
+                    self.warnings = warnings;
+                } else {
+                    merge_warnings(&mut self.warnings, warnings);
+                }
                 let added = self.sources.len() - old_count;
                 self.status = if added == 0 && !self.warnings.is_empty() {
                     "未添加数据表，请查看读取提示".into()
@@ -165,13 +198,17 @@ impl SheetForge {
                 for item in result.tables {
                     self.sources[item.index] = item.table;
                 }
-                self.warnings = result.failures;
-                self.status = format!("已重读 {count} 张表");
+                if count == 0 && !result.failures.is_empty() {
+                    self.report_error(result.failures.join("\n"));
+                } else {
+                    self.status = format!("已重读 {count} 张表");
+                }
+                merge_warnings(&mut self.warnings, result.failures);
                 self.refresh_plan();
             }
             Ok(Completed::Source(preview)) => self.source_preview = Some(preview),
             Ok(Completed::Preview(preview)) => {
-                self.output_view.reset_preview();
+                self.output_view.set_preview(&preview);
                 self.preview = Some(preview);
             }
             Ok(Completed::Check(issues, destination)) => {
@@ -247,15 +284,23 @@ impl SheetForge {
     }
 
     fn replace_workspace(&mut self, tables: Vec<SourceTable>, options: MergeOptions) {
+        let default_output = tables
+            .first()
+            .and_then(|table| table.path.parent())
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("合并结果.xlsx"));
         self.sources = tables;
         self.options = options;
         self.source_view = sources::SourceView::default();
         self.source_view.rebuild(&self.sources);
         self.mapping_view = mapping::MappingView::default();
+        self.output_view.reset_workspace(default_output);
+        self.confirmation = None;
         self.warnings.clear();
         self.source_preview = None;
         self.source_preview_index = None;
         self.last_export = None;
+        self.error = None;
         self.page = Page::Sources;
         self.refresh_plan();
     }
@@ -270,6 +315,7 @@ impl SheetForge {
     fn invalidate_results(&mut self) {
         self.preview = None;
         self.issues = None;
+        self.output_view.clear_preview();
     }
 
     fn scan(&mut self, ui: &mut Ui<'_>, paths: Vec<PathBuf>) {
@@ -303,10 +349,9 @@ impl SheetForge {
     fn export(&mut self, ui: &mut Ui<'_>, destination: Destination) {
         let tables = self.sources.clone();
         let options = self.options.clone();
-        self.start(ui, "正在准备输出…", move |worker| {
+        self.start_with_kind(ui, JobKind::Export, "正在准备输出…", move |worker| {
             jobs::write_output(tables, options, destination, worker)
         });
-        self.exporting = self.job.is_some();
     }
 
     fn file_results(&mut self, ui: &mut Ui<'_>) {
@@ -321,14 +366,16 @@ impl SheetForge {
         }
         if let Some([path]) = ui.file_dialog_result("open-scheme") {
             self.open_scheme(ui, path.clone());
+            return;
         }
         if let Some([path]) = ui.file_dialog_result("save-scheme") {
             let path = path.clone();
             let tables = self.sources.clone();
             let options = self.options.clone();
-            self.start(ui, "正在保存方案…", move |_| {
+            self.start_write(ui, "正在保存方案…", move |_| {
                 jobs::save_scheme(&path, tables, options)
             });
+            return;
         }
         if let Some([path]) = ui.file_dialog_result("xlsx-output") {
             self.accept_output_path(path.clone());
@@ -336,7 +383,7 @@ impl SheetForge {
         if let Some(paths) = ui.file_dialog_result("save-report") {
             if let (Some(report), [path]) = (self.output_view.pending_report.take(), paths) {
                 let path = path.clone();
-                self.start(ui, "正在保存检查报告…", move |_| {
+                self.start_write(ui, "正在保存检查报告…", move |_| {
                     jobs::save_report(path, &report)
                 });
             }
@@ -464,14 +511,25 @@ impl SheetForge {
                     let choice = ui
                         .dropdown_menu(&recent)
                         .children(|ui| {
-                            for folder in &self.settings.recent_folders {
-                                if ui.menu_item(folder).clicked() {
-                                    return Some((true, PathBuf::from(folder)));
+                            if !self.settings.recent_folders.is_empty() {
+                                ui.menu_label("最近文件夹");
+                                for folder in &self.settings.recent_folders {
+                                    if ui.menu_item(folder).icon(IconName::Folder).clicked() {
+                                        return Some((true, PathBuf::from(folder)));
+                                    }
                                 }
                             }
-                            for scheme in &self.settings.recent_schemes {
-                                if ui.menu_item(scheme).clicked() {
-                                    return Some((false, PathBuf::from(scheme)));
+                            if !self.settings.recent_folders.is_empty()
+                                && !self.settings.recent_schemes.is_empty()
+                            {
+                                ui.menu_separator();
+                            }
+                            if !self.settings.recent_schemes.is_empty() {
+                                ui.menu_label("最近方案");
+                                for scheme in &self.settings.recent_schemes {
+                                    if ui.menu_item(scheme).icon(IconName::File).clicked() {
+                                        return Some((false, PathBuf::from(scheme)));
+                                    }
                                 }
                             }
                             None
@@ -540,7 +598,7 @@ impl SheetForge {
                 if self.job.is_some() && self.progress > 0.0 {
                     ui.text(format!("{:.0}%", self.progress * 100.0)).muted();
                 }
-                if self.exporting
+                if self.job_kind == JobKind::Export
                     && ui
                         .button(if self.cancelling {
                             "正在取消…"
@@ -614,12 +672,25 @@ impl SheetForge {
                 }
             });
         });
+        let mut clear_error = false;
         if let Some(error) = &self.error {
             ui.dialog("errors").title("操作失败").children(|ui| {
                 ui.scroll().w_fill().max_h(330).children(|ui| {
                     ui.text(error).w_fill().selectable();
                 });
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("清除错误").outline().clicked() {
+                        clear_error = true;
+                        ui.close_dialog("errors");
+                    }
+                    if ui.button("关闭").primary().clicked() {
+                        ui.close_dialog("errors");
+                    }
+                });
             });
+        }
+        if clear_error {
+            self.error = None;
         }
         ui.dialog("warnings").title("读取提示").children(|ui| {
             ui.list(self.warnings.len())
@@ -667,11 +738,24 @@ impl App for SheetForge {
     }
 
     fn close_requested(&mut self, _: Window) -> bool {
-        if self.exporting {
-            self.status = "输出任务仍在运行，请先取消或等待完成".into();
-            false
-        } else {
-            true
+        match self.job_kind {
+            JobKind::Export => {
+                self.status = "输出任务仍在运行，请先取消或等待完成".into();
+                false
+            }
+            JobKind::Write => {
+                self.status = "正在保存文件或配置，请稍候完成".into();
+                false
+            }
+            JobKind::Idle | JobKind::Read => true,
+        }
+    }
+}
+
+fn merge_warnings(existing: &mut Vec<String>, incoming: Vec<String>) {
+    for warning in incoming {
+        if !existing.contains(&warning) {
+            existing.push(warning);
         }
     }
 }

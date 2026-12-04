@@ -4,7 +4,7 @@ use super::{
 };
 use crate::model::{header_key, MergeMode, SourceTable, TransformOp};
 use cpui::{IconName, Side, TableColumn, Ui};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 const TRANSFORMS: [(Option<TransformOp>, &str); 5] = [
     (None, "多种清洗规则"),
@@ -18,10 +18,11 @@ const TRANSFORMS: [(Option<TransformOp>, &str); 5] = [
 pub(super) struct MappingView {
     groups: Vec<FieldGroup>,
     visible: Vec<usize>,
+    matching: Vec<(usize, Field)>,
+    conflicts: BTreeSet<Field>,
     query: String,
     source_query: String,
     only_shared: bool,
-    scope: Option<usize>,
     selected: Option<usize>,
     checked_members: BTreeSet<usize>,
     target: String,
@@ -32,6 +33,7 @@ pub(super) struct MappingView {
 impl MappingView {
     pub fn rebuild(&mut self, tables: &[SourceTable], headers: &[String], mode: MergeMode) {
         let selected = self.first_selected_field();
+        self.conflicts = find_same_table_conflicts(tables);
         self.groups = if mode == MergeMode::Manual {
             workspace::group_fields(tables, headers)
         } else {
@@ -69,17 +71,38 @@ impl MappingView {
             })
             .map(|(index, _)| index)
             .collect();
-        self.select_field(selected);
+        self.select_field(tables, selected);
     }
 
-    fn select(&mut self, row: Option<usize>) {
+    fn select(&mut self, tables: &[SourceTable], row: Option<usize>) {
         self.selected = row;
         self.checked_members.clear();
-        self.scope = None;
         self.transform_draft = None;
         self.target = self
             .group_index()
             .map_or_else(String::new, |index| self.groups[index].target.clone());
+        self.refresh_matching(tables);
+    }
+
+    fn refresh_matching(&mut self, tables: &[SourceTable]) {
+        let Some(index) = self.group_index() else {
+            self.matching.clear();
+            return;
+        };
+        let queried = self.source_query.trim().to_lowercase();
+        self.matching = self.groups[index]
+            .members
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, field)| {
+                queried.is_empty()
+                    || tables[field.0]
+                        .display_name()
+                        .to_lowercase()
+                        .contains(&queried)
+            })
+            .collect();
     }
 
     fn first_selected_field(&self) -> Option<Field> {
@@ -87,13 +110,14 @@ impl MappingView {
             .and_then(|index| self.groups[index].members.first().copied())
     }
 
-    fn select_field(&mut self, field: Option<Field>) {
+    fn select_field(&mut self, tables: &[SourceTable], field: Option<Field>) -> bool {
         let position = field.and_then(|field| {
             self.visible
                 .iter()
                 .position(|index| self.groups[*index].members.contains(&field))
         });
-        self.select(position);
+        self.select(tables, position);
+        position.is_some()
     }
 
     fn restore_scope(&mut self, fields: &[Field]) {
@@ -105,17 +129,46 @@ impl MappingView {
                 .enumerate()
                 .filter_map(|(position, field)| chosen.contains(field).then_some(position))
                 .collect();
-            self.scope = self.checked_members.first().copied();
         }
     }
 
     pub fn clear_selection(&mut self) {
-        self.select(None);
+        self.selected = None;
+        self.checked_members.clear();
+        self.matching.clear();
+        self.transform_draft = None;
+        self.target.clear();
     }
 
     fn group_index(&self) -> Option<usize> {
         self.selected.and_then(|row| self.visible.get(row)).copied()
     }
+}
+
+fn find_same_table_conflicts(tables: &[SourceTable]) -> BTreeSet<Field> {
+    let mut conflicts = BTreeSet::new();
+    for (table_index, table) in tables.iter().enumerate().filter(|(_, table)| table.enabled) {
+        let mut counts = HashMap::<String, usize>::new();
+        for mapping in &table.mappings {
+            if !mapping.enabled {
+                continue;
+            }
+            let key = header_key(&mapping.target_name);
+            if !key.is_empty() {
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+        for (field_index, mapping) in table.mappings.iter().enumerate() {
+            if !mapping.enabled {
+                continue;
+            }
+            let key = header_key(&mapping.target_name);
+            if counts.get(&key).copied().unwrap_or(0) > 1 {
+                conflicts.insert((table_index, field_index));
+            }
+        }
+    }
+    conflicts
 }
 
 impl SheetForge {
@@ -228,7 +281,7 @@ impl SheetForge {
                     })
                     .changed()
                 {
-                    view.select(view.selected);
+                    view.select(&self.sources, view.selected);
                 }
             });
             self.group_details(ui, busy);
@@ -238,7 +291,7 @@ impl SheetForge {
     fn group_details(&mut self, ui: &mut Ui<'_>, busy: bool) {
         let Some(index) = self.mapping_view.group_index() else {
             ui.column()
-                .w(320)
+                .w(340)
                 .h_fill()
                 .center()
                 .gap(7)
@@ -256,29 +309,17 @@ impl SheetForge {
         };
         let view = &mut self.mapping_view;
         let group = &view.groups[index];
-        let queried = view.source_query.trim().to_lowercase();
-        let matching: Vec<_> = group
-            .members
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, field)| {
-                queried.is_empty()
-                    || self.sources[field.0]
-                        .display_name()
-                        .to_lowercase()
-                        .contains(&queried)
-            })
-            .collect();
+        let total_members = group.members.len();
+        let matching_len = view.matching.len();
         let mut rename = false;
-        let selected_fields = || {
-            matching.iter().filter_map(|&(position, field)| {
+        let mut current_transforms = view
+            .matching
+            .iter()
+            .filter_map(|&(position, field)| {
                 (view.checked_members.is_empty() || view.checked_members.contains(&position))
                     .then_some(field)
             })
-        };
-        let mut current_transforms =
-            selected_fields().map(|(table, field)| self.sources[table].mappings[field].transform);
+            .map(|(table, field)| self.sources[table].mappings[field].transform);
         let current_transform = current_transforms
             .next()
             .filter(|first| current_transforms.all(|transform| transform == *first));
@@ -287,8 +328,9 @@ impl SheetForge {
         let mut enabled = None;
         let mut reset = false;
         let mut preview = None;
+        let danger = ui.theme().danger;
         ui.column()
-            .w(320)
+            .w(340)
             .h_fill()
             .p(13)
             .gap(8)
@@ -303,10 +345,14 @@ impl SheetForge {
                     .truncate()
                     .tooltip(&group.name);
                 let count = view.checked_members.len();
-                ui.text(if count == 0 {
-                    format!("当前范围 {} 个来源", matching.len())
+                let effective_count = if count > 0 { count } else { matching_len };
+                let partial = effective_count < total_members;
+                ui.text(if count > 0 {
+                    format!("已勾选 {count} / {total_members} 个来源")
+                } else if matching_len < total_members {
+                    format!("当前筛选 {matching_len} / {total_members} 个来源")
                 } else {
-                    format!("已勾选 {count} 个来源")
+                    format!("当前范围 {total_members} 个来源")
                 })
                 .text_sm()
                 .muted();
@@ -319,7 +365,7 @@ impl SheetForge {
                         .disabled(busy)
                         .response();
                     rename = ui
-                        .button(if count > 0 && count < matching.len() {
+                        .button(if partial {
                             "拆出改名"
                         } else {
                             "应用名称"
@@ -381,30 +427,24 @@ impl SheetForge {
                         .disabled(busy)
                         .clicked();
                 });
-                if let Some(member) = view.scope {
-                    if ui
-                        .button("预览源表")
-                        .ghost()
-                        .small()
-                        .disabled(busy)
-                        .clicked()
-                    {
-                        preview = Some(group.members[member].0);
-                    }
-                }
                 ui.separator();
-                ui.list(matching.len())
+                ui.list(matching_len)
                     .fill()
                     .row_height(36)
                     .show(|ui, position| {
-                        let (member, (table_index, field_index)) = matching[position];
+                        let (member, (table_index, field_index)) = view.matching[position];
                         let table = &self.sources[table_index];
                         let field = &table.mappings[field_index];
+                        let conflict = view.conflicts.contains(&(table_index, field_index));
                         ui.row().fill().items_center().gap(4).children(|ui| {
                             let mut checked = view.checked_members.contains(&member);
                             if ui
                                 .checkbox(&mut checked, "")
-                                .aria_label(format_args!("编辑来源 {}", table.display_name()))
+                                .aria_label(format_args!(
+                                    "编辑来源 {} 第 {} 列",
+                                    table.display_name(),
+                                    field.source_index + 1
+                                ))
                                 .tooltip("将此来源纳入编辑范围")
                                 .disabled(busy)
                                 .changed()
@@ -414,7 +454,6 @@ impl SheetForge {
                                 } else {
                                     view.checked_members.remove(&member);
                                 }
-                                view.scope = Some(member);
                                 view.transform_draft = None;
                             }
                             let name = table.display_name();
@@ -422,10 +461,36 @@ impl SheetForge {
                                 .text_sm()
                                 .truncate()
                                 .w_fill()
-                                .tooltip(format_args!("{name} · {}", field.target_name));
+                                .tooltip(format_args!(
+                                    "{name} · 第 {} 列 · {}",
+                                    field.source_index + 1,
+                                    field.target_name
+                                ));
+                            ui.text(format_args!("第{}列", field.source_index + 1))
+                                .text_sm()
+                                .mono()
+                                .muted();
+                            if conflict {
+                                ui.text("重复")
+                                    .text_sm()
+                                    .text_color(danger)
+                                    .tooltip("同表存在重复目标字段");
+                            }
                             ui.text(if field.enabled { "保留" } else { "排除" })
                                 .text_sm()
                                 .muted();
+                            if ui
+                                .button("预览源表")
+                                .icon(IconName::Eye)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip(format_args!("预览 {name}"))
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                preview = Some(table_index);
+                            }
                         });
                     });
             });
@@ -445,9 +510,10 @@ impl SheetForge {
         };
         if let Some(change) = change {
             let scoped = !view.checked_members.is_empty();
-            let fields: Vec<_> = matching
-                .into_iter()
-                .filter_map(|(position, field)| {
+            let fields: Vec<_> = view
+                .matching
+                .iter()
+                .filter_map(|&(position, field)| {
                     (view.checked_members.is_empty() || view.checked_members.contains(&position))
                         .then_some(field)
                 })
@@ -457,7 +523,13 @@ impl SheetForge {
                     self.error = None;
                     self.status = format!("已更新 {} 个来源字段", fields.len());
                     self.refresh_plan();
-                    self.mapping_view.select_field(fields.first().copied());
+                    let target_field = fields.first().copied();
+                    if !self.mapping_view.select_field(&self.sources, target_field)
+                        && self.mapping_view.only_shared
+                    {
+                        self.mapping_view.only_shared = false;
+                        self.mapping_view.filter_to(&self.sources, target_field);
+                    }
                     if scoped {
                         self.mapping_view.restore_scope(&fields);
                     }
@@ -487,35 +559,17 @@ impl SheetForge {
                         .changed();
                     ui.separator();
                     ui.heading("按字段筛选");
-                    let mut columns = vec![(String::new(), "不限字段")];
-                    columns.extend(
-                        self.headers
-                            .iter()
-                            .map(|name| (name.clone(), name.as_str())),
-                    );
-                    if !self.options.filter_column.is_empty()
-                        && !columns.iter().any(|(key, _)| {
-                            header_key(key) == header_key(&self.options.filter_column)
-                        })
-                    {
-                        let missing = self.options.filter_column.clone();
-                        changed |= ui
-                            .select(
-                                &mut self.options.filter_column,
-                                &[(missing, "字段已不存在")],
-                            )
-                            .w_fill()
-                            .changed();
-                        if ui.button("清除缺失字段").outline().clicked() {
-                            self.options.filter_column.clear();
-                            changed = true;
-                        }
-                    }
+                    let (columns, missing) =
+                        filter_column_choices(&self.headers, &mut self.options.filter_column);
                     changed |= ui
                         .select(&mut self.options.filter_column, &columns)
                         .aria_label("筛选字段")
                         .w_fill()
                         .changed();
+                    if missing && ui.button("清除缺失字段").outline().small().clicked() {
+                        self.options.filter_column.clear();
+                        changed = true;
+                    }
                     changed |= ui
                         .text_input(&mut self.options.filter_text)
                         .placeholder("输入要匹配的文本")
@@ -615,5 +669,127 @@ impl SheetForge {
             view.order_selected = None;
             self.refresh_plan();
         }
+    }
+}
+
+fn filter_column_choices(
+    headers: &[String],
+    current: &mut String,
+) -> (Vec<(String, String)>, bool) {
+    if !current.is_empty() {
+        let key = header_key(current);
+        if let Some(canonical) = headers.iter().find(|name| header_key(name) == key) {
+            if *current != *canonical {
+                *current = canonical.clone();
+            }
+        }
+    }
+    let mut columns = Vec::with_capacity(headers.len() + 2);
+    columns.push((String::new(), "不限字段".to_owned()));
+    let missing = !current.is_empty()
+        && !headers
+            .iter()
+            .any(|name| header_key(name) == header_key(current));
+    if missing {
+        columns.push((current.clone(), format!("{current}（字段已不存在）")));
+    }
+    columns.extend(headers.iter().map(|name| (name.clone(), name.clone())));
+    (columns, missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan;
+
+    #[test]
+    fn filter_column_choices_normalizes_case_and_keeps_missing_in_one_select() {
+        let headers = vec!["Amount".to_owned(), "Customer".to_owned()];
+        let mut current = "amount".to_owned();
+        let (choices, missing) = filter_column_choices(&headers, &mut current);
+        assert!(!missing);
+        assert_eq!(current, "Amount");
+        assert_eq!(choices.len(), 3);
+
+        let mut ghost = "已删除列".to_owned();
+        let (choices, missing) = filter_column_choices(&headers, &mut ghost);
+        assert!(missing);
+        assert_eq!(choices.len(), 4);
+        assert_eq!(choices[1].0, "已删除列");
+        assert!(choices[1].1.contains("字段已不存在"));
+    }
+
+    #[test]
+    fn cleaning_sheet_renders_single_filter_select_when_column_is_missing() {
+        use cpui::{accesskit::Role, App, Context, Offscreen, Theme};
+
+        let app = SheetForge {
+            headers: vec!["金额".into()],
+            options: crate::model::MergeOptions {
+                filter_column: "缺失字段".into(),
+                ..crate::model::MergeOptions::default()
+            },
+            ..SheetForge::default()
+        };
+
+        struct SheetHost(SheetForge);
+        impl App for SheetHost {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.open_dialog("cleaning");
+                self.0.cleaning_sheet(ui, false);
+            }
+        }
+
+        let mut host = SheetHost(app);
+        let mut target = Offscreen::new(640.0, 480.0, 1.0).unwrap();
+        let mut context = Context::new(Theme::light());
+        let mut now = std::time::Instant::now();
+        for _ in 0..8 {
+            now += std::time::Duration::from_millis(50);
+            context.input.time = Some(now);
+            context.frame(&mut target, &mut host);
+        }
+        let selects: Vec<_> = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| node.role() == Role::ComboBox)
+            .collect();
+        assert_eq!(selects.len(), 1);
+        assert_eq!(selects[0].1.value(), Some("缺失字段（字段已不存在）"));
+    }
+
+    #[test]
+    fn mapping_view_detects_conflicts_and_keeps_split_field_visible_under_only_shared() {
+        let directory = tempfile::tempdir().unwrap();
+        let a_path = directory.path().join("a.csv");
+        let b_path = directory.path().join("b.csv");
+        std::fs::write(&a_path, "金额,备注\n100,x\n").unwrap();
+        std::fs::write(&b_path, "金额,备注\n200,y\n").unwrap();
+        let mut a = scan::scan_file(&a_path).unwrap().0.remove(0);
+        a.mappings[1].target_name = "金额".into();
+        let b = scan::scan_file(&b_path).unwrap().0.remove(0);
+        let mut tables = vec![a, b];
+
+        let mut view = MappingView {
+            only_shared: true,
+            ..MappingView::default()
+        };
+        let headers = vec!["金额".into(), "备注".into()];
+        view.rebuild(&tables, &headers, MergeMode::Manual);
+        assert!(view.conflicts.contains(&(0, 0)));
+        assert!(view.conflicts.contains(&(0, 1)));
+
+        tables[0].mappings[1].target_name = "备注".into();
+        let mut options = crate::model::MergeOptions::default();
+        workspace::apply_fields(&mut tables, &mut options, &[(1, 0)], Change::Rename("实收"))
+            .unwrap();
+        let headers = crate::model::build_output_plan(&tables, &options).headers;
+        view.rebuild(&tables, &headers, MergeMode::Manual);
+        assert!(!view.select_field(&tables, Some((1, 0))));
+        view.only_shared = false;
+        view.filter_to(&tables, Some((1, 0)));
+        assert_eq!(view.target, "实收");
+        assert_eq!(view.matching.len(), 1);
     }
 }

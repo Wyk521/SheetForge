@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Mutex, OnceLock,
     },
 };
 
@@ -143,7 +143,7 @@ pub(super) fn read_sources(paths: Vec<PathBuf>, worker: &Worker) -> Result<Compl
             }
         })
         .map(Path::to_path_buf);
-    let paths: Vec<_> = paths
+    let mut paths: Vec<_> = paths
         .into_iter()
         .flat_map(|path| {
             if path.is_dir() {
@@ -155,6 +155,8 @@ pub(super) fn read_sources(paths: Vec<PathBuf>, worker: &Worker) -> Result<Compl
             }
         })
         .collect();
+    paths.sort();
+    paths.dedup();
     if paths.is_empty() {
         bail!("没有找到支持的表格文件");
     }
@@ -303,9 +305,17 @@ fn write_excel(
     Ok(summary)
 }
 
-pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?)
+pub(super) fn runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+        OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => Err(anyhow!("无法初始化异步运行时：{error}")),
+    }
 }

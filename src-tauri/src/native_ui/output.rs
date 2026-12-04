@@ -1,4 +1,8 @@
-use super::{jobs, sources::preview_grid, Completed, Destination, SheetForge};
+use super::{
+    jobs,
+    sources::{preview_grid, PreviewGridState},
+    Completed, Destination, SheetForge,
+};
 use crate::{
     database::{self, DatabaseImportRequest, DatabaseProfilesDto},
     inspect::{self, IssueLevel},
@@ -43,6 +47,8 @@ pub(super) struct OutputView {
     pub show_checks: bool,
     pub pending_report: Option<String>,
     preview_group: usize,
+    preview_group_options: Vec<(usize, String)>,
+    preview_grid: PreviewGridState,
     selected_issue: Option<usize>,
     profiles: BTreeMap<String, ConnectionProfile>,
     profiles_path: String,
@@ -69,6 +75,8 @@ impl Default for OutputView {
             show_checks: false,
             pending_report: None,
             preview_group: 0,
+            preview_group_options: Vec::new(),
+            preview_grid: PreviewGridState::default(),
             selected_issue: None,
             profiles: BTreeMap::new(),
             profiles_path: String::new(),
@@ -94,9 +102,38 @@ impl OutputView {
         self.selected_issue = Some(0);
     }
 
-    pub fn reset_preview(&mut self) {
+    pub fn set_preview(&mut self, preview: &inspect::MergedPreview) {
         self.show_checks = false;
         self.preview_group = 0;
+        self.preview_grid.reset();
+        self.preview_group_options = preview
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| {
+                (
+                    index,
+                    format!("{} / {}", group.source_file, group.source_sheet),
+                )
+            })
+            .collect();
+    }
+
+    pub fn clear_preview(&mut self) {
+        self.preview_group = 0;
+        self.preview_group_options.clear();
+        self.preview_grid.reset();
+    }
+
+    pub fn reset_workspace(&mut self, default_path: Option<PathBuf>) {
+        self.path = default_path;
+        self.show_checks = false;
+        self.pending_report = None;
+        self.preview_group = 0;
+        self.preview_group_options.clear();
+        self.preview_grid.reset();
+        self.selected_issue = None;
+        self.overwrite_path = None;
     }
 
     pub fn profiles_updated(
@@ -248,23 +285,30 @@ impl SheetForge {
                 if self.output_view.show_checks {
                     self.show_issues(ui);
                 } else if let Some(preview) = &self.preview {
-                    let groups: Vec<_> = preview
-                        .groups
-                        .iter()
-                        .enumerate()
-                        .map(|(index, group)| {
-                            (
-                                index,
-                                format!("{} / {}", group.source_file, group.source_sheet),
-                            )
-                        })
-                        .collect();
-                    ui.select(&mut self.output_view.preview_group, &groups)
-                        .w_fill();
-                    if let Some(group) = preview.groups.get(self.output_view.preview_group) {
-                        ui.key(group.source_index, |ui| {
-                            preview_grid(ui, &preview.headers, &group.rows);
+                    if preview.groups.is_empty() {
+                        ui.column().fill().center().gap(6).children(|ui| {
+                            ui.heading("暂无可预览的来源");
+                            ui.text("当前筛选条件下没有可展示的来源样本。")
+                                .text_sm()
+                                .muted();
                         });
+                    } else {
+                        if ui
+                            .select(
+                                &mut self.output_view.preview_group,
+                                &self.output_view.preview_group_options,
+                            )
+                            .w_fill()
+                            .changed()
+                        {
+                            self.output_view.preview_grid.reset();
+                        }
+                        if let Some(group) = preview.groups.get(self.output_view.preview_group) {
+                            let grid_state = &mut self.output_view.preview_grid;
+                            ui.key(group.source_index, |ui| {
+                                preview_grid(ui, &preview.headers, &group.rows, grid_state);
+                            });
+                        }
                     }
                 } else {
                     ui.column().fill().center().gap(8).children(|ui| {
@@ -798,7 +842,7 @@ impl SheetForge {
             let profile = view.editor.profile.clone();
             let password = optional_password(&view.editor.password);
             let remember = view.editor.remember;
-            self.start(ui, "正在保存连接…", move |_| {
+            self.start_write(ui, "正在保存连接…", move |_| {
                 let status =
                     database::save_profile(name.clone(), profile, password.clone(), remember)?;
                 Ok(Completed::Profiles {
@@ -810,7 +854,7 @@ impl SheetForge {
             });
         } else if delete {
             let name = view.editor.selected.clone();
-            self.start(ui, "正在删除连接…", move |_| {
+            self.start_write(ui, "正在删除连接…", move |_| {
                 database::delete_profile(name)?;
                 Ok(Completed::Profiles {
                     profiles: database::get_profiles()?,
