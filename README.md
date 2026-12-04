@@ -71,7 +71,9 @@ cargo build --locked --release
 ```
 
 - 真实 PostgreSQL 17 集成测试与性能测试说明见 [测试说明](tests/README.md)。
-- 推送到 `main` 后，GitHub Actions（[build-windows.yml](.github/workflows/build-windows.yml)）会先运行 Linux PostgreSQL 集成测试，再在 Windows 上完成检查、编译、SHA-256 计算、构建来源证明，并将 `SheetForge.exe` 与 `SHA256SUMS.txt` 直接发布到 GitHub Releases。
+- **自动化 CI 与发版**：
+  - [ci.yml](.github/workflows/ci.yml)：代码推送到 `main` 或提 PR 时自动运行格式化、Clippy、全量测试与 PostgreSQL 集成测试（仅修改 `*.md`、`docs/` 等文档不会触发构建）。
+  - [release.yml](.github/workflows/release.yml)：推送版本标签（如 `git tag v0.8.0 && git push origin v0.8.0`）或在 GitHub **Actions → Release → Run workflow** 手动触发时，才执行完整打包、生成 `SHA256SUMS.txt` 与构建来源证明，并将 `SheetForge.exe` 直接发布到 GitHub Releases。
 - 如需兼容旧版 Tauri + Vue 界面，仍可通过 `--no-default-features --features legacy-ui` 构建。
 
 ## 项目结构
