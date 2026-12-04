@@ -1,7 +1,6 @@
 use super::{
-    jobs,
-    sources::{preview_grid, PreviewGridState},
-    Completed, Destination, DialogKind, Page, SheetForge,
+    grid::{FastGridState, TAG_MERGED_PREVIEW},
+    jobs, Completed, Destination, DialogKind, Page, SheetForge,
 };
 use crate::{
     database::{self, DatabaseImportRequest, DatabaseProfilesDto},
@@ -9,7 +8,7 @@ use crate::{
     pg_import::config::ConnectionProfile,
 };
 use anyhow::{bail, Result};
-use cpui::{ButtonVariant, IconName, Side, Ui};
+use cpui::{ButtonVariant, Frame, IconName, Rect, Side, Theme, Ui};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -49,7 +48,7 @@ pub(super) struct OutputView {
     pub pending_report: Option<String>,
     preview_group: usize,
     preview_group_options: Vec<(usize, String)>,
-    preview_grid: PreviewGridState,
+    preview_grid: FastGridState,
     preview_auto_attempted: bool,
     check_auto_attempted: bool,
     profiles: BTreeMap<String, ConnectionProfile>,
@@ -79,7 +78,7 @@ impl Default for OutputView {
             pending_report: None,
             preview_group: 0,
             preview_group_options: Vec::new(),
-            preview_grid: PreviewGridState::default(),
+            preview_grid: FastGridState::default(),
             preview_auto_attempted: false,
             check_auto_attempted: false,
             profiles: BTreeMap::new(),
@@ -148,6 +147,19 @@ impl OutputView {
         self.preview_grid.reset();
         self.preview_auto_attempted = false;
         self.check_auto_attempted = false;
+    }
+
+    pub fn paint_preview(
+        &mut self,
+        frame: &mut Frame<'_>,
+        rect: Rect,
+        theme: Theme,
+        preview: &inspect::MergedPreview,
+    ) {
+        if let Some(group) = preview.groups.get(self.preview_group) {
+            self.preview_grid
+                .paint(frame, rect, theme, &preview.headers, &group.rows);
+        }
     }
 
     pub fn reset_workspace(&mut self, default_path: Option<PathBuf>) {
@@ -405,7 +417,12 @@ impl SheetForge {
                         if let Some(group) = preview.groups.get(self.output_view.preview_group) {
                             let grid_state = &mut self.output_view.preview_grid;
                             ui.key(group.source_index, |ui| {
-                                preview_grid(ui, &preview.headers, &group.rows, grid_state);
+                                grid_state.show(
+                                    ui,
+                                    TAG_MERGED_PREVIEW,
+                                    &preview.headers,
+                                    &group.rows,
+                                );
                             });
                         }
                     }

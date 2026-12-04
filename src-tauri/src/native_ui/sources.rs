@@ -1,6 +1,10 @@
-use super::{format_count, jobs, Completed, DialogKind, Page, SheetForge, EXTENSIONS};
+use super::{
+    format_count,
+    grid::{FastGridState, TAG_SOURCE_PREVIEW},
+    jobs, Completed, DialogKind, Page, SheetForge, EXTENSIONS,
+};
 use crate::{model::SourceTable, scan};
-use cpui::{IconName, Key, Side, TableColumn, Ui};
+use cpui::{Frame, IconName, Key, Rect, Side, Theme, Ui};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
@@ -26,19 +30,6 @@ enum Removal {
 }
 
 #[derive(Default)]
-pub(super) struct PreviewGridState {
-    scroll_x: f32,
-    viewport_w: f32,
-}
-
-impl PreviewGridState {
-    pub fn reset(&mut self) {
-        self.scroll_x = 0.0;
-        self.viewport_w = 0.0;
-    }
-}
-
-#[derive(Default)]
 pub(super) struct SourceView {
     groups: Vec<SourceGroup>,
     rows: Vec<SourceRow>,
@@ -46,7 +37,7 @@ pub(super) struct SourceView {
     query: String,
     header_drafts: HashMap<usize, (usize, usize)>,
     removal: Option<Removal>,
-    preview_grid: PreviewGridState,
+    preview_grid: FastGridState,
 }
 
 impl SourceView {
@@ -81,6 +72,17 @@ impl SourceView {
 
     pub fn clear_header_drafts(&mut self) {
         self.header_drafts.clear();
+    }
+
+    pub fn paint_preview(
+        &mut self,
+        frame: &mut Frame<'_>,
+        rect: Rect,
+        theme: Theme,
+        headers: &[String],
+        rows: &[Vec<String>],
+    ) {
+        self.preview_grid.paint(frame, rect, theme, headers, rows);
     }
 
     fn filter(&mut self, sources: &[SourceTable]) {
@@ -759,7 +761,12 @@ impl SheetForge {
                     if let Some(preview) = &self.source_preview {
                         let grid_state = &mut self.source_view.preview_grid;
                         ui.key(index, |ui| {
-                            preview_grid(ui, &preview.headers, &preview.rows, grid_state)
+                            grid_state.show(
+                                ui,
+                                TAG_SOURCE_PREVIEW,
+                                &preview.headers,
+                                &preview.rows,
+                            );
                         });
                     } else if let Some(error) = &self.error {
                         ui.text(error).w_fill();
@@ -792,214 +799,9 @@ fn short_path(path: &str) -> String {
     }
 }
 
-pub(super) fn preview_grid(
-    ui: &mut Ui<'_>,
-    headers: &[String],
-    rows: &[Vec<String>],
-    state: &mut PreviewGridState,
-) {
-    const ROW_NUMBER_WIDTH: f32 = 45.0;
-    const MIN_COLUMN_WIDTH: f32 = 116.0;
-    const TABLE_CELL_GAP: f32 = 12.0;
-    const TABLE_FRAME_X: f32 = 28.0;
-    const VIRTUALIZE_THRESHOLD: usize = 24;
-    const COLUMN_OVERSCAN: usize = 4;
-    if headers.is_empty() {
-        ui.text("没有可预览的字段").muted();
-        return;
-    }
-    ui.text(format_args!("{} 行样本 · {} 列", rows.len(), headers.len()))
-        .text_sm()
-        .muted();
-    if headers.len() <= VIRTUALIZE_THRESHOLD {
-        let grid_width =
-            (ROW_NUMBER_WIDTH + headers.len() as f32 * MIN_COLUMN_WIDTH).max(ui.available_width());
-        let columns: Vec<_> = std::iter::once(TableColumn::new("#").w(ROW_NUMBER_WIDTH))
-            .chain(
-                headers
-                    .iter()
-                    .map(|header| TableColumn::new(header).w_fill()),
-            )
-            .collect();
-        ui.scroll().flex_row().fill().children(|ui| {
-            ui.column().w(grid_width).h_fill().pb(10).children(|ui| {
-                ui.table(&columns, rows.len()).h_fill().show(|row, index| {
-                    row.text(index + 1).mono().muted();
-                    for column in 0..headers.len() {
-                        let value = rows[index].get(column).map_or("", String::as_str);
-                        row.text(value).selectable().tooltip(value);
-                    }
-                });
-            });
-        });
-        return;
-    }
-
-    let col_step = MIN_COLUMN_WIDTH + TABLE_CELL_GAP;
-    let total_width = (TABLE_FRAME_X + ROW_NUMBER_WIDTH + headers.len() as f32 * col_step)
-        .max(ui.available_width());
-    let viewport_w = if state.viewport_w > 0.0 {
-        state.viewport_w
-    } else {
-        ui.available_width().max(MIN_COLUMN_WIDTH)
-    };
-    let data_start = TABLE_FRAME_X * 0.5 + ROW_NUMBER_WIDTH + TABLE_CELL_GAP;
-    let visible_left = (state.scroll_x - data_start).max(0.0);
-    let visible_right = (state.scroll_x + viewport_w - data_start).max(0.0);
-    let first_col = ((visible_left / col_step).floor() as usize)
-        .saturating_sub(COLUMN_OVERSCAN)
-        .min(headers.len() - 1);
-    let last_col = (((visible_right / col_step).ceil() as usize) + COLUMN_OVERSCAN + 1)
-        .clamp(first_col + 1, headers.len());
-
-    let (content_rect, viewport_resp) = ui.column().fill().children_with_response(|ui| {
-        ui.scroll().flex_row().fill().children(|ui| {
-            let (_, content_resp) = ui
-                .row()
-                .w(total_width)
-                .h_fill()
-                .pb(10)
-                .children_with_response(|ui| {
-                    let include_row_number = first_col == 0;
-                    let left_px = if include_row_number {
-                        0.0
-                    } else {
-                        ROW_NUMBER_WIDTH + TABLE_CELL_GAP + first_col as f32 * col_step
-                    };
-                    let slice_len = last_col - first_col;
-                    let table_w = if include_row_number {
-                        TABLE_FRAME_X + ROW_NUMBER_WIDTH + slice_len as f32 * col_step
-                    } else {
-                        TABLE_FRAME_X + slice_len as f32 * col_step - TABLE_CELL_GAP
-                    };
-                    let right_px = (total_width - left_px - table_w).max(0.0);
-                    ui.column().w(left_px).h_fill().children(|_| {});
-                    ui.column().w(table_w).h_fill().children(|ui| {
-                        let mut columns =
-                            Vec::with_capacity(slice_len + usize::from(include_row_number));
-                        if include_row_number {
-                            columns.push(TableColumn::new("#").w(ROW_NUMBER_WIDTH));
-                        }
-                        columns.extend(
-                            headers[first_col..last_col]
-                                .iter()
-                                .map(|header| TableColumn::new(header).w(MIN_COLUMN_WIDTH)),
-                        );
-                        ui.key("preview-table", |ui| {
-                            ui.table(&columns, rows.len()).h_fill().show(|row, index| {
-                                if include_row_number {
-                                    row.text(index + 1).mono().muted();
-                                }
-                                for column in first_col..last_col {
-                                    let value = rows[index].get(column).map_or("", String::as_str);
-                                    row.text(value).selectable().tooltip(value);
-                                }
-                            });
-                        });
-                    });
-                    ui.column().w(right_px).h_fill().children(|_| {});
-                });
-            content_resp.rect()
-        })
-    });
-    let viewport_rect = viewport_resp.rect();
-    if viewport_rect.w > 0.0 && content_rect.w > 0.0 {
-        let next_scroll_x = (viewport_rect.x - content_rect.x).max(0.0);
-        if (next_scroll_x - state.scroll_x).abs() > 0.5
-            || (viewport_rect.w - state.viewport_w).abs() > 0.5
-        {
-            state.scroll_x = next_scroll_x;
-            state.viewport_w = viewport_rect.w;
-            ui.waker().wake();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preview_scrollbar_drags_to_the_last_column() {
-        use cpui::{accesskit::Role, App, Context, Offscreen, Theme};
-        use std::time::{Duration, Instant};
-
-        struct Preview {
-            headers: Vec<String>,
-            rows: Vec<Vec<String>>,
-            grid: PreviewGridState,
-        }
-
-        impl App for Preview {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                ui.open_dialog("preview");
-                ui.sheet("preview")
-                    .side(Side::Right)
-                    .size(450)
-                    .children(|ui| {
-                        preview_grid(ui, &self.headers, &self.rows, &mut self.grid);
-                    });
-            }
-        }
-
-        let headers: Vec<_> = (1..=13).map(|column| format!("Column {column}")).collect();
-        let mut app = Preview {
-            rows: vec![headers.clone()],
-            headers,
-            grid: PreviewGridState::default(),
-        };
-        let mut target = Offscreen::new(520.0, 280.0, 1.0).unwrap();
-        let mut context = Context::new(Theme::light());
-        let mut now = Instant::now();
-        let mut frame = |context: &mut Context| {
-            now += Duration::from_millis(50);
-            context.input.time = Some(now);
-            context.frame(&mut target, &mut app);
-        };
-        for _ in 0..8 {
-            frame(&mut context);
-        }
-        let bounds = |context: &Context, label: &str| {
-            context
-                .accessibility()
-                .nodes
-                .into_iter()
-                .find(|(_, node)| node.value() == Some(label) || node.label() == Some(label))
-                .and_then(|(_, node)| node.bounds())
-                .unwrap_or_else(|| panic!("missing bounds for {label}"))
-        };
-        let table = context
-            .accessibility()
-            .nodes
-            .into_iter()
-            .find(|(_, node)| node.role() == Role::Table)
-            .and_then(|(_, node)| node.bounds())
-            .unwrap();
-        let before = bounds(&context, "Column 13");
-        assert!(before.x0 > 520.0);
-
-        let drag_y = (table.y1 + 4.0) as f32;
-        context.input.pointer = Some(((table.x0 + 40.0) as f32, drag_y));
-        for _ in 0..8 {
-            frame(&mut context);
-        }
-        context.input.pressed = true;
-        context.input.down = true;
-        frame(&mut context);
-        context.input.pointer = Some((503.0, drag_y));
-        frame(&mut context);
-        context.input.released = true;
-        context.input.down = false;
-        frame(&mut context);
-
-        let after = bounds(&context, "Column 13");
-        assert!(after.x0 >= table.x0 && after.x1 <= 520.0, "{after:?}");
-
-        context.input.pointer = Some(((table.x0 + 40.0) as f32, (table.y0 + 20.0) as f32));
-        context.input.scroll_x = -2_000.0;
-        frame(&mut context);
-        assert_eq!(bounds(&context, "Column 13"), before);
-    }
 
     #[test]
     fn bulk_selection_targets_matches_even_when_a_workbook_is_collapsed() {
@@ -1025,107 +827,6 @@ mod tests {
         assert!(!sources[1].enabled);
         view.set_matching_enabled(&mut sources, true);
         assert!(sources[1].enabled);
-    }
-
-    #[test]
-    fn wide_preview_virtualizes_columns_and_drags_to_last_column() {
-        use cpui::{accesskit::Role, App, Context, Offscreen, Theme};
-        use std::time::{Duration, Instant};
-
-        struct Preview {
-            headers: Vec<String>,
-            rows: Vec<Vec<String>>,
-            grid: PreviewGridState,
-        }
-
-        impl App for Preview {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                ui.open_dialog("preview");
-                ui.sheet("preview")
-                    .side(Side::Right)
-                    .size(450)
-                    .children(|ui| {
-                        preview_grid(ui, &self.headers, &self.rows, &mut self.grid);
-                    });
-            }
-        }
-
-        let headers: Vec<_> = (1..=512).map(|column| format!("Column {column}")).collect();
-        let mut app = Preview {
-            rows: vec![headers.clone()],
-            headers,
-            grid: PreviewGridState::default(),
-        };
-        let mut target = Offscreen::new(520.0, 280.0, 1.0).unwrap();
-        let mut context = Context::new(Theme::light());
-        let mut now = Instant::now();
-        let mut frame = |context: &mut Context| {
-            now += Duration::from_millis(50);
-            context.input.time = Some(now);
-            context.frame(&mut target, &mut app);
-        };
-        for _ in 0..8 {
-            frame(&mut context);
-        }
-        let find_bounds = |context: &Context, label: &str| {
-            context
-                .accessibility()
-                .nodes
-                .into_iter()
-                .find(|(_, node)| node.value() == Some(label) || node.label() == Some(label))
-                .and_then(|(_, node)| node.bounds())
-        };
-        let header_count = |context: &Context| {
-            context
-                .accessibility()
-                .nodes
-                .into_iter()
-                .filter(|(_, node)| node.role() == Role::ColumnHeader)
-                .count()
-        };
-        assert!(find_bounds(&context, "Column 1").is_some());
-        assert!(find_bounds(&context, "Column 512").is_none());
-        assert!(
-            header_count(&context) < 25,
-            "expected virtualized header slice, got {}",
-            header_count(&context)
-        );
-
-        let table = context
-            .accessibility()
-            .nodes
-            .into_iter()
-            .find(|(_, node)| node.role() == Role::Table)
-            .and_then(|(_, node)| node.bounds())
-            .unwrap();
-        let drag_y = (table.y1 + 4.0) as f32;
-        context.input.pointer = Some(((table.x0 + 16.0) as f32, drag_y));
-        for _ in 0..8 {
-            frame(&mut context);
-        }
-        context.input.pressed = true;
-        context.input.down = true;
-        frame(&mut context);
-        context.input.pointer = Some((503.0, drag_y));
-        frame(&mut context);
-        context.input.released = true;
-        context.input.down = false;
-        for _ in 0..4 {
-            frame(&mut context);
-        }
-
-        let last = find_bounds(&context, "Column 512").expect("Column 512 should be mounted");
-        assert!(last.x0 >= table.x0 && last.x1 <= 520.0, "{last:?}");
-        assert!(find_bounds(&context, "Column 1").is_none());
-        assert!(header_count(&context) < 25);
-
-        context.input.pointer = Some(((table.x0 + 40.0) as f32, (table.y0 + 20.0) as f32));
-        context.input.scroll_x = -80_000.0;
-        for _ in 0..4 {
-            frame(&mut context);
-        }
-        assert!(find_bounds(&context, "Column 1").is_some());
-        assert!(find_bounds(&context, "Column 512").is_none());
     }
 
     #[test]

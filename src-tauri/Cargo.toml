@@ -62,8 +62,60 @@ keyring = { version = "3.6", default-features = false, features = ["apple-native
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# 借鉴 Winc 对 cpui-render 的实测结论：fat LTO 会按主 crate 的优化级别重写全部代码，
+# 设为 "z" 会显著拖慢 CPU 逐像素合成与表格滚动；主 crate 与渲染/数据热路径保持 opt-level = 2，
+# 其余外围依赖用 "s" 控制单文件体积。
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = "fat"
 codegen-units = 1
-strip = "symbols"
+strip = true
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.cpui-render]
+opt-level = 2
+
+[profile.release.package.cpui]
+opt-level = 2
+
+[profile.release.package.swash]
+opt-level = 2
+
+[profile.release.package.skrifa]
+opt-level = 2
+
+[profile.release.package.zeno]
+opt-level = 2
+
+[profile.release.package.calamine]
+opt-level = 2
+
+[profile.release.package.csv]
+opt-level = 2
+
+[profile.release.package.encoding_rs]
+opt-level = 2
+
+[profile.release.package.flate2]
+opt-level = 2
+
+[profile.release.package.zlib-rs]
+opt-level = 2
+
+[profile.release.package.memchr]
+opt-level = 2
+
+[profile.release.package.quick-xml]
+opt-level = 2
+
+[profile.release.package.rust_xlsxwriter]
+opt-level = 2

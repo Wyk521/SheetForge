@@ -1,3 +1,4 @@
+mod grid;
 mod jobs;
 mod mapping;
 mod output;
@@ -11,9 +12,12 @@ use crate::{
     inspect::{self, CheckIssue, IssueLevel, MergedPreview, PreviewTable},
     model::{build_output_plan, MergeOptions, SourceTable},
 };
-use cpui::{App, Bitmap, ButtonVariant, Color, IconName, Locale, Options, Theme, Ui, Window};
+use cpui::{
+    App, Bitmap, ButtonVariant, Color, Frame, IconName, Locale, Options, Rect, Shortcut, Theme, Ui,
+    Window,
+};
 use jobs::{Completed, Destination, DialogKind, FilePicker, Job, Output};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xls", "xlsb", "ods", "csv", "tsv"];
 const BUILD_PAGE: &str = "https://github.com/Wyk521/SheetForge/actions/workflows/build-cpui.yml?query=branch%3Acodex%2Fcpui-ui";
@@ -103,6 +107,7 @@ struct SheetForge {
     error: Option<String>,
     last_export: Option<PathBuf>,
     settings: config::AppSettings,
+    theme: Option<Theme>,
 }
 
 impl SheetForge {
@@ -786,11 +791,9 @@ impl SheetForge {
                                     self.report_error(format!("无法打开结果：{error}"));
                                 }
                             }
-                            if let Some(parent) = path.parent() {
-                                if ui.button("打开目录").ghost().small().clicked() {
-                                    if let Err(error) = open::that_detached(parent) {
-                                        self.report_error(format!("无法打开目录：{error}"));
-                                    }
+                            if ui.button("在文件夹中显示").ghost().small().clicked() {
+                                if let Err(error) = reveal_in_file_manager(&path) {
+                                    self.report_error(format!("无法定位输出文件：{error}"));
                                 }
                             }
                         }
@@ -873,6 +876,9 @@ impl SheetForge {
                     ui.text(error).w_fill().selectable();
                 });
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("复制错误").icon(IconName::Copy).ghost().clicked() {
+                        ui.copy_text(error);
+                    }
                     if ui.button("清除错误").outline().clicked() {
                         clear_error = true;
                         ui.close_dialog("errors");
@@ -899,12 +905,28 @@ impl SheetForge {
                 });
         });
     }
+    fn handle_shortcuts(&mut self, ui: &Ui<'_>) {
+        if self.is_busy() || self.has_modal(ui) {
+            return;
+        }
+        if ui.shortcut_pressed(Shortcut::command('o')) {
+            self.open_picker(ui, DialogKind::OpenFiles, || {
+                jobs::open_files_dialog(EXTENSIONS)
+            });
+        } else if ui.shortcut_pressed(Shortcut::command('s')) && !self.sources.is_empty() {
+            self.open_picker(ui, DialogKind::SaveScheme, jobs::save_scheme_dialog);
+        } else if ui.shortcut_pressed(Shortcut::command('l')) {
+            self.open_picker(ui, DialogKind::OpenScheme, jobs::open_scheme_dialog);
+        }
+    }
 }
 
 impl App for SheetForge {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.theme = Some(ui.theme());
         self.collect(ui);
         self.file_results(ui);
+        self.handle_shortcuts(ui);
         ui.column().fill().children(|ui| {
             ui.key("top", |ui| self.topbar(ui));
             ui.separator();
@@ -924,6 +946,29 @@ impl App for SheetForge {
             self.source_dialogs(ui);
             self.output_dialogs(ui);
         });
+    }
+
+    fn paint(&mut self, tag: u32, frame: &mut Frame<'_>, rect: Rect) {
+        let theme = self.theme.unwrap_or_else(Theme::light);
+        match tag {
+            grid::TAG_SOURCE_PREVIEW => {
+                if let Some(preview) = &self.source_preview {
+                    self.source_view.paint_preview(
+                        frame,
+                        rect,
+                        theme,
+                        &preview.headers,
+                        &preview.rows,
+                    );
+                }
+            }
+            grid::TAG_MERGED_PREVIEW => {
+                if let Some(preview) = &self.preview {
+                    self.output_view.paint_preview(frame, rect, theme, preview);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn close_requested(&mut self, _: Window) -> bool {
@@ -967,4 +1012,32 @@ fn merge_warnings(existing: &mut Vec<String>, incoming: Vec<String>) {
             existing.push(warning);
         }
     }
+}
+
+fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let quoted = absolute.to_string_lossy().replace('"', "\"\"");
+        let spawn = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{quoted}\""))
+            .spawn();
+        if spawn.is_ok() {
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    let folder = path.parent().unwrap_or(path);
+    open::that_detached(folder)
 }
