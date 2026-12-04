@@ -3,147 +3,243 @@ use super::{
     Page, SheetForge,
 };
 use crate::model::{header_key, MergeMode, SourceTable, TransformOp};
-use cpui::{ButtonVariant, IconName, TableColumn, Ui};
-use std::collections::{BTreeSet, HashMap};
+use cpui::{ButtonVariant, IconName, Key, Ui};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const TRANSFORMS: [(Option<TransformOp>, &str); 5] = [
-    (None, "多种清洗规则"),
-    (Some(TransformOp::None), "保持原值"),
-    (Some(TransformOp::Trim), "去首尾空格"),
+    (None, "多种规则"),
+    (Some(TransformOp::None), "不处理"),
+    (Some(TransformOp::Trim), "去空格"),
     (Some(TransformOp::Uppercase), "转大写"),
     (Some(TransformOp::Lowercase), "转小写"),
 ];
+
+type GroupKey = (String, String);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum StatusFilter {
+    #[default]
+    All,
+    Enabled,
+    Excluded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlatRow {
+    Group(usize),
+    ExpandToolbar(usize),
+    SourceMember { group_index: usize, field: Field },
+}
+
+#[derive(Default)]
+struct SplitDialogState {
+    group_key: Option<GroupKey>,
+    group_name: String,
+    group_target: String,
+    members: Vec<Field>,
+    target: String,
+}
+
+enum MappingAction {
+    ToggleGroup {
+        key: GroupKey,
+        members: Vec<Field>,
+        enabled: bool,
+    },
+    ToggleMember {
+        field: Field,
+        enabled: bool,
+    },
+    RenameGroup {
+        key: GroupKey,
+        members: Vec<Field>,
+        target: String,
+    },
+    RenameMember {
+        group_key: GroupKey,
+        field: Field,
+        target: String,
+    },
+    TransformGroup {
+        members: Vec<Field>,
+        transform: TransformOp,
+    },
+    ResetGroup {
+        key: GroupKey,
+        members: Vec<Field>,
+    },
+    BulkEnabled {
+        members: Vec<Field>,
+        enabled: bool,
+    },
+    MoveOutputColumn {
+        from: usize,
+        to: usize,
+    },
+    ResetOrder,
+    PreviewSource(usize),
+    OpenSplit {
+        key: GroupKey,
+        group_name: String,
+        group_target: String,
+        members: Vec<Field>,
+    },
+}
 
 #[derive(Default)]
 pub(super) struct MappingView {
     groups: Vec<FieldGroup>,
     visible: Vec<usize>,
-    matching: Vec<(usize, Field)>,
+    flat_rows: Vec<FlatRow>,
     conflicts: BTreeSet<Field>,
     query: String,
-    source_query: String,
     only_shared: bool,
-    selected: Option<usize>,
-    checked_members: BTreeSet<usize>,
-    target: String,
-    transform_draft: Option<TransformOp>,
-    order_selected: Option<usize>,
-    show_order_tab: bool,
+    status_filter: StatusFilter,
+    expanded: HashSet<GroupKey>,
+    checked_sources: HashMap<GroupKey, BTreeSet<Field>>,
+    target_drafts: HashMap<GroupKey, String>,
+    source_target_drafts: HashMap<Field, String>,
+    focused_group_input: Option<GroupKey>,
+    focused_source_input: Option<Field>,
+    split_dialog: SplitDialogState,
 }
 
 impl MappingView {
     pub fn rebuild(&mut self, tables: &[SourceTable], headers: &[String], mode: MergeMode) {
-        let selected = self.first_selected_field();
         self.conflicts = find_same_table_conflicts(tables);
         self.groups = if mode == MergeMode::Manual {
             workspace::group_fields(tables, headers)
         } else {
             Vec::new()
         };
-        self.filter_to(tables, selected);
+        let valid_keys: HashSet<GroupKey> = self.groups.iter().map(group_key).collect();
+        self.expanded.retain(|key| valid_keys.contains(key));
+        self.target_drafts.retain(|key, _| valid_keys.contains(key));
+        self.checked_sources.retain(|key, members| {
+            let Some(group) = self.groups.iter().find(|group| group_key(group) == *key) else {
+                return false;
+            };
+            members.retain(|field| group.members.contains(field));
+            !members.is_empty()
+        });
+        let valid_fields: HashSet<Field> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.members.iter().copied())
+            .collect();
+        self.source_target_drafts
+            .retain(|field, _| valid_fields.contains(field));
+        self.filter(tables);
     }
 
     fn filter(&mut self, tables: &[SourceTable]) {
-        self.filter_to(tables, self.first_selected_field());
-    }
-
-    fn filter_to(&mut self, tables: &[SourceTable], selected: Option<Field>) {
         let query = self.query.trim().to_lowercase();
-        let source_query = self.source_query.trim().to_lowercase();
         self.visible = self
             .groups
             .iter()
             .enumerate()
             .filter(|(_, group)| {
-                let shared = group
-                    .members
-                    .first()
-                    .is_some_and(|first| group.members.iter().any(|field| field.0 != first.0));
-                (!self.only_shared || shared)
-                    && (source_query.is_empty()
-                        || group.members.iter().any(|field| {
-                            tables[field.0]
-                                .display_name()
-                                .to_lowercase()
-                                .contains(&source_query)
-                        }))
-                    && (group.name.to_lowercase().contains(&query)
-                        || group.target.to_lowercase().contains(&query))
+                let table_count = distinct_table_count(&group.members);
+                if self.only_shared && table_count < 2 {
+                    return false;
+                }
+                let (enabled_count, total) = enabled_stats(tables, &group.members);
+                match self.status_filter {
+                    StatusFilter::All => {}
+                    StatusFilter::Enabled if enabled_count == 0 => return false,
+                    StatusFilter::Excluded if enabled_count == total => return false,
+                    StatusFilter::Enabled | StatusFilter::Excluded => {}
+                }
+                query.is_empty()
+                    || group.name.to_lowercase().contains(&query)
+                    || group.target.to_lowercase().contains(&query)
+                    || group.members.iter().any(|&(table_index, _)| {
+                        tables[table_index]
+                            .display_name()
+                            .to_lowercase()
+                            .contains(&query)
+                    })
             })
             .map(|(index, _)| index)
             .collect();
-        self.select_field(tables, selected);
+        self.rebuild_flat_rows();
     }
 
-    fn select(&mut self, tables: &[SourceTable], row: Option<usize>) {
-        self.selected = row;
-        self.checked_members.clear();
-        self.transform_draft = None;
-        self.target = self
-            .group_index()
-            .map_or_else(String::new, |index| self.groups[index].target.clone());
-        self.refresh_matching(tables);
-    }
-
-    fn refresh_matching(&mut self, tables: &[SourceTable]) {
-        let Some(index) = self.group_index() else {
-            self.matching.clear();
-            return;
-        };
-        let queried = self.source_query.trim().to_lowercase();
-        self.matching = self.groups[index]
-            .members
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, field)| {
-                queried.is_empty()
-                    || tables[field.0]
-                        .display_name()
-                        .to_lowercase()
-                        .contains(&queried)
-            })
-            .collect();
-    }
-
-    fn first_selected_field(&self) -> Option<Field> {
-        self.group_index()
-            .and_then(|index| self.groups[index].members.first().copied())
-    }
-
-    fn select_field(&mut self, tables: &[SourceTable], field: Option<Field>) -> bool {
-        let position = field.and_then(|field| {
-            self.visible
-                .iter()
-                .position(|index| self.groups[*index].members.contains(&field))
-        });
-        self.select(tables, position);
-        position.is_some()
-    }
-
-    fn restore_scope(&mut self, fields: &[Field]) {
-        if let Some(index) = self.group_index() {
-            let chosen: BTreeSet<_> = fields.iter().copied().collect();
-            self.checked_members = self.groups[index]
-                .members
-                .iter()
-                .enumerate()
-                .filter_map(|(position, field)| chosen.contains(field).then_some(position))
-                .collect();
+    fn rebuild_flat_rows(&mut self) {
+        self.flat_rows.clear();
+        for &group_index in &self.visible {
+            self.flat_rows.push(FlatRow::Group(group_index));
+            let key = group_key(&self.groups[group_index]);
+            if self.expanded.contains(&key) {
+                self.flat_rows.push(FlatRow::ExpandToolbar(group_index));
+                for &field in &self.groups[group_index].members {
+                    self.flat_rows
+                        .push(FlatRow::SourceMember { group_index, field });
+                }
+            }
         }
     }
 
-    pub fn clear_selection(&mut self) {
-        self.selected = None;
-        self.checked_members.clear();
-        self.matching.clear();
-        self.transform_draft = None;
-        self.target.clear();
+    fn toggle_expanded(&mut self, key: GroupKey) {
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.rebuild_flat_rows();
     }
 
-    fn group_index(&self) -> Option<usize> {
-        self.selected.and_then(|row| self.visible.get(row)).copied()
+    fn counts(&self, tables: &[SourceTable]) -> (usize, usize, usize) {
+        let mut enabled_groups = 0;
+        let mut excluded_groups = 0;
+        for group in &self.groups {
+            let (enabled_count, total) = enabled_stats(tables, &group.members);
+            if enabled_count > 0 {
+                enabled_groups += 1;
+            }
+            if enabled_count < total {
+                excluded_groups += 1;
+            }
+        }
+        (self.groups.len(), enabled_groups, excluded_groups)
     }
+
+    pub fn clear_selection(&mut self) {
+        self.expanded.clear();
+        self.checked_sources.clear();
+        self.target_drafts.clear();
+        self.source_target_drafts.clear();
+        self.focused_group_input = None;
+        self.focused_source_input = None;
+        self.split_dialog = SplitDialogState::default();
+        self.rebuild_flat_rows();
+    }
+}
+
+fn group_key(group: &FieldGroup) -> GroupKey {
+    (header_key(&group.name), header_key(&group.target))
+}
+
+fn distinct_table_count(members: &[Field]) -> usize {
+    let mut seen = HashSet::with_capacity(members.len());
+    for &(table_index, _) in members {
+        seen.insert(table_index);
+    }
+    seen.len()
+}
+
+fn enabled_stats(tables: &[SourceTable], members: &[Field]) -> (usize, usize) {
+    let enabled = members
+        .iter()
+        .filter(|&&(table_index, field_index)| tables[table_index].mappings[field_index].enabled)
+        .count();
+    (enabled, members.len())
+}
+
+fn uniform_transform(tables: &[SourceTable], members: &[Field]) -> Option<TransformOp> {
+    let mut iter = members
+        .iter()
+        .map(|&(table_index, field_index)| tables[table_index].mappings[field_index].transform);
+    let first = iter.next()?;
+    iter.all(|op| op == first).then_some(first)
 }
 
 fn find_same_table_conflicts(tables: &[SourceTable]) -> BTreeSet<Field> {
@@ -194,8 +290,8 @@ impl SheetForge {
             return;
         }
         match self.options.mode {
-            MergeMode::Manual => self.mapping_editor(ui, busy),
-            MergeMode::Intersection => self.output_order(ui, busy, None),
+            MergeMode::Manual => self.mapping_table(ui, busy),
+            MergeMode::Intersection => self.intersection_order(ui, busy),
         }
     }
 
@@ -214,14 +310,14 @@ impl SheetForge {
             .rounded_lg()
             .disabled(busy)
             .children(|ui| {
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
                     ui.text("合并方式").text_sm().font_semibold();
                     ui.row().gap(4).items_center().children(|ui| {
                         for (mode, label, tip) in [
                             (
                                 MergeMode::Manual,
                                 "修正表头",
-                                "按字段名对齐所有启用表，可改名、清洗与拆分字段",
+                                "按字段名对齐所有启用表，可直接开关保留/排除、改名、清洗与调序",
                             ),
                             (
                                 MergeMode::Intersection,
@@ -250,13 +346,16 @@ impl SheetForge {
                     let border = ui.theme().border;
                     ui.column().w(1).h(18).bg(border).children(|_| {});
                     rebuild |= ui
-                        .checkbox(&mut self.options.include_source_file, "附加来源文件列")
+                        .switch(&mut self.options.include_source_file, "来源文件列")
+                        .tooltip("在输出中附加「来源文件」列")
                         .changed();
                     rebuild |= ui
-                        .checkbox(&mut self.options.include_source_sheet, "附加来源工作表列")
+                        .switch(&mut self.options.include_source_sheet, "来源工作表列")
+                        .tooltip("在输出中附加「来源工作表」列")
                         .changed();
                     changed |= ui
-                        .checkbox(&mut self.options.deduplicate, "删除重复行")
+                        .switch(&mut self.options.deduplicate, "删除重复行")
+                        .tooltip("合并结果中去除完全相同的重复行")
                         .changed();
                     ui.spacer();
                     if ui
@@ -271,7 +370,7 @@ impl SheetForge {
                     }
                 });
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text("按字段筛选").text_sm().font_semibold();
+                    ui.text("行筛选").text_sm().font_semibold();
                     let (columns, missing) =
                         filter_column_choices(&self.headers, &mut self.options.filter_column);
                     changed |= ui
@@ -306,428 +405,1111 @@ impl SheetForge {
         }
     }
 
-    fn mapping_editor(&mut self, ui: &mut Ui<'_>, busy: bool) {
-        let wide = ui.available_width() >= 1060.0;
-        if !wide {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                if ui
-                    .button("字段映射")
-                    .variant(if !self.mapping_view.show_order_tab {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .small()
-                    .clicked()
-                {
-                    self.mapping_view.show_order_tab = false;
-                }
-                if ui
-                    .button(format!("输出列顺序 ({})", self.headers.len()))
-                    .variant(if self.mapping_view.show_order_tab {
-                        ButtonVariant::Secondary
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .small()
-                    .clicked()
-                {
-                    self.mapping_view.show_order_tab = true;
-                }
-            });
-            if self.mapping_view.show_order_tab {
-                self.output_order(ui, busy, None);
-                return;
-            }
-        }
+    fn mapping_table(&mut self, ui: &mut Ui<'_>, busy: bool) {
+        let mut actions: Vec<MappingAction> = Vec::new();
+        let mut filter_dirty = false;
+        let mut toggle_expand: Option<GroupKey> = None;
+        let mut next_focused_group: Option<GroupKey> = None;
+        let mut next_focused_source: Option<Field> = None;
 
-        ui.row().fill().gap(10).children(|ui| {
-            ui.column().fill().gap(8).children(|ui| {
-                ui.row().w_fill().items_center().gap(6).children(|ui| {
-                    let mut changed = ui
-                        .text_input(&mut self.mapping_view.query)
-                        .placeholder("查找源字段或目标字段")
-                        .icon(IconName::Search)
-                        .small()
-                        .w_fill()
-                        .changed();
-                    changed |= ui
-                        .text_input(&mut self.mapping_view.source_query)
-                        .placeholder("筛选来源表")
-                        .small()
-                        .w(140)
-                        .changed();
-                    changed |= ui
-                        .checkbox(&mut self.mapping_view.only_shared, "仅多表")
-                        .changed();
-                    if changed {
-                        self.mapping_view.filter(&self.sources);
-                    }
-                });
-                let view = &mut self.mapping_view;
-                let cols = [
-                    TableColumn::new("源字段").w_fill(),
-                    TableColumn::new("目标字段").w_fill(),
-                    TableColumn::new("来源").w(48),
-                ];
-                if ui
-                    .table(&cols, view.visible.len())
-                    .h_fill()
-                    .selected(&mut view.selected)
-                    .show(|row, position| {
-                        let group = &view.groups[view.visible[position]];
-                        row.text(&group.name).tooltip(&group.name);
-                        row.text(&group.target).tooltip(&group.target);
-                        row.text(group.members.len()).muted();
-                    })
-                    .changed()
-                {
-                    view.select(&self.sources, view.selected);
-                }
-            });
-            self.group_details(ui, busy);
-            if wide {
-                self.output_order(ui, busy, Some(240.0));
-            }
-        });
-    }
+        let (total_groups, enabled_groups, excluded_groups) =
+            self.mapping_view.counts(&self.sources);
+        let has_conflicts = !self.mapping_view.conflicts.is_empty();
 
-    fn group_details(&mut self, ui: &mut Ui<'_>, busy: bool) {
-        let Some(index) = self.mapping_view.group_index() else {
-            ui.column()
-                .w(335)
-                .h_fill()
-                .center()
-                .gap(7)
-                .p(16)
-                .bg_surface()
-                .bordered()
-                .rounded_lg()
-                .children(|ui| {
-                    ui.text("点击左侧字段开始调整").font_semibold();
-                    ui.text("可统一改名、设置空格/大小写清洗，或勾选单个来源拆出改名。")
-                        .text_sm()
-                        .muted();
-                });
-            return;
-        };
-        let view = &mut self.mapping_view;
-        let group = &view.groups[index];
-        let total_members = group.members.len();
-        let matching_len = view.matching.len();
-        let mut rename = false;
-        let mut current_transforms = view
-            .matching
+        // Collect currently visible members for bulk keep/exclude buttons.
+        let visible_members: Vec<Field> = self
+            .mapping_view
+            .visible
             .iter()
-            .filter_map(|&(position, field)| {
-                (view.checked_members.is_empty() || view.checked_members.contains(&position))
-                    .then_some(field)
-            })
-            .map(|(table, field)| self.sources[table].mappings[field].transform);
-        let current_transform = current_transforms
-            .next()
-            .filter(|first| current_transforms.all(|transform| transform == *first));
-        let mut chosen_transform = view.transform_draft.or(current_transform);
-        let mut transform = None;
-        let mut enabled = None;
-        let mut reset = false;
-        let mut preview = None;
-        let danger = ui.theme().danger;
+            .flat_map(|&index| self.mapping_view.groups[index].members.iter().copied())
+            .collect();
+        let any_visible_excluded = visible_members
+            .iter()
+            .any(|&(t, f)| !self.sources[t].mappings[f].enabled);
+        let any_visible_enabled = visible_members
+            .iter()
+            .any(|&(t, f)| self.sources[t].mappings[f].enabled);
+
+        let theme = ui.theme();
+        let header_positions: HashMap<String, usize> = self
+            .headers
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (header_key(name), index))
+            .collect();
+        let header_len = self.headers.len();
+
         ui.column()
-            .w(335)
-            .h_fill()
-            .p(12)
-            .gap(8)
+            .fill()
             .bg_surface()
             .bordered()
             .rounded_lg()
             .children(|ui| {
-                ui.text(&group.name)
-                    .font_bold()
-                    .text_size(15)
+                // Toolbar
+                ui.row()
                     .w_fill()
-                    .truncate()
-                    .tooltip(&group.name);
-                let count = view.checked_members.len();
-                let effective_count = if count > 0 { count } else { matching_len };
-                let partial = effective_count < total_members;
-                ui.text(if count > 0 {
-                    format!("已勾选 {count} / {total_members} 个来源")
-                } else if matching_len < total_members {
-                    format!("当前筛选 {matching_len} / {total_members} 个来源")
-                } else {
-                    format!("当前范围 {total_members} 个来源")
-                })
-                .text_sm()
-                .muted();
-                ui.row().w_fill().gap(6).children(|ui| {
-                    let edit = ui
-                        .text_input(&mut view.target)
-                        .aria_label("目标字段名")
-                        .placeholder("目标字段名")
-                        .small()
-                        .w_fill()
-                        .disabled(busy)
-                        .response();
-                    rename = ui
-                        .button(if partial {
-                            "拆出改名"
-                        } else {
-                            "应用名称"
-                        })
-                        .primary()
-                        .small()
-                        .disabled(busy)
-                        .clicked()
-                        || (edit.focused() && ui.key_pressed_on(&edit, cpui::Key::Enter) && !busy);
-                });
-                ui.row().w_fill().gap(6).children(|ui| {
-                    let choices = if current_transform.is_none() {
-                        &TRANSFORMS[..]
-                    } else {
-                        &TRANSFORMS[1..]
-                    };
-                    if ui
-                        .select(&mut chosen_transform, choices)
-                        .aria_label("清洗规则")
-                        .small()
-                        .w_fill()
-                        .disabled(busy)
-                        .changed()
-                    {
-                        view.transform_draft = chosen_transform;
-                    }
-                    if ui
-                        .button("应用清洗")
-                        .outline()
-                        .small()
-                        .disabled(busy || chosen_transform.is_none())
-                        .clicked()
-                    {
-                        transform = chosen_transform;
-                    }
-                });
-                ui.row().w_fill().gap(6).children(|ui| {
-                    if ui
-                        .button("保留字段")
-                        .outline()
-                        .small()
-                        .disabled(busy)
-                        .clicked()
-                    {
-                        enabled = Some(true);
-                    }
-                    if ui
-                        .button("排除字段")
-                        .outline()
-                        .small()
-                        .disabled(busy)
-                        .clicked()
-                    {
-                        enabled = Some(false);
-                    }
-                    reset = ui
-                        .button("恢复默认")
-                        .ghost()
-                        .small()
-                        .disabled(busy)
-                        .clicked();
-                });
-                ui.separator();
-                ui.list(matching_len)
-                    .fill()
-                    .row_height(34)
-                    .show(|ui, position| {
-                        let (member, (table_index, field_index)) = view.matching[position];
-                        let table = &self.sources[table_index];
-                        let field = &table.mappings[field_index];
-                        let conflict = view.conflicts.contains(&(table_index, field_index));
-                        ui.row().fill().items_center().gap(4).children(|ui| {
-                            let mut checked = view.checked_members.contains(&member);
-                            if ui
-                                .checkbox(&mut checked, "")
-                                .aria_label(format_args!(
-                                    "编辑来源 {} 第 {} 列",
-                                    table.display_name(),
-                                    field.source_index + 1
-                                ))
-                                .tooltip("勾选后仅修改已选来源")
-                                .disabled(busy)
-                                .changed()
-                            {
-                                if checked {
-                                    view.checked_members.insert(member);
-                                } else {
-                                    view.checked_members.remove(&member);
+                    .px(12)
+                    .py(10)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        filter_dirty |= ui
+                            .text_input(&mut self.mapping_view.query)
+                            .placeholder("搜索源字段、目标字段或来源表")
+                            .icon(IconName::Search)
+                            .small()
+                            .w(230)
+                            .changed();
+                        filter_dirty |= ui
+                            .checkbox(&mut self.mapping_view.only_shared, "只看多表字段")
+                            .changed();
+                        ui.row().gap(4).items_center().children(|ui| {
+                            for (filter, label) in [
+                                (StatusFilter::All, format!("全部 ({total_groups})")),
+                                (StatusFilter::Enabled, format!("已保留 ({enabled_groups})")),
+                                (
+                                    StatusFilter::Excluded,
+                                    format!("已排除 ({excluded_groups})"),
+                                ),
+                            ] {
+                                let active = self.mapping_view.status_filter == filter;
+                                if ui
+                                    .button(label)
+                                    .variant(if active {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .small()
+                                    .clicked()
+                                    && !active
+                                {
+                                    self.mapping_view.status_filter = filter;
+                                    filter_dirty = true;
                                 }
-                                view.transform_draft = None;
-                            }
-                            let name = table.display_name();
-                            ui.text(&name)
-                                .text_sm()
-                                .truncate()
-                                .w_fill()
-                                .tooltip(format_args!(
-                                    "{name} · 第 {} 列 · {}",
-                                    field.source_index + 1,
-                                    field.target_name
-                                ));
-                            ui.text(format_args!("第{}列", field.source_index + 1))
-                                .text_sm()
-                                .mono()
-                                .muted();
-                            if conflict {
-                                ui.text("重复")
-                                    .text_sm()
-                                    .text_color(danger)
-                                    .tooltip("同表存在重复目标字段");
-                            }
-                            ui.text(if field.enabled { "保留" } else { "排除" })
-                                .text_sm()
-                                .muted();
-                            if ui
-                                .button("预览源表")
-                                .icon(IconName::Eye)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .tooltip(format_args!("预览 {name}"))
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                preview = Some(table_index);
                             }
                         });
+                        if has_conflicts {
+                            ui.badge("同表冲突")
+                                .danger()
+                                .tooltip("同一张表的多个启用列指向相同目标，请改名或关闭其中一列");
+                        }
+                        ui.spacer();
+                        if ui
+                            .button("全部保留")
+                            .outline()
+                            .small()
+                            .tooltip("保留当前列表中的所有字段")
+                            .disabled(busy || !any_visible_excluded)
+                            .clicked()
+                        {
+                            actions.push(MappingAction::BulkEnabled {
+                                members: visible_members.clone(),
+                                enabled: true,
+                            });
+                        }
+                        if ui
+                            .button("全部排除")
+                            .outline()
+                            .small()
+                            .tooltip("排除当前列表中的所有字段，方便只打开需要的几个字段")
+                            .disabled(busy || !any_visible_enabled)
+                            .clicked()
+                        {
+                            actions.push(MappingAction::BulkEnabled {
+                                members: visible_members.clone(),
+                                enabled: false,
+                            });
+                        }
+                        if ui
+                            .button("重置顺序")
+                            .ghost()
+                            .small()
+                            .tooltip("恢复默认输出列顺序")
+                            .disabled(busy || self.options.output_order.is_empty())
+                            .clicked()
+                        {
+                            actions.push(MappingAction::ResetOrder);
+                        }
                     });
+
+                ui.separator();
+
+                // Column Headers
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(7)
+                    .gap(8)
+                    .items_center()
+                    .bg_muted()
+                    .children(|ui| {
+                        ui.column().w(28).children(|_| {});
+                        ui.text("源字段").text_sm().font_semibold().muted().w_fill();
+                        ui.text("来源").text_sm().font_semibold().muted().w(58);
+                        ui.text("顺序").text_sm().font_semibold().muted().w(60);
+                        ui.text("目标字段")
+                            .text_sm()
+                            .font_semibold()
+                            .muted()
+                            .w_fill();
+                        ui.text("保留/排除")
+                            .text_sm()
+                            .font_semibold()
+                            .muted()
+                            .w(88);
+                        ui.text("清洗").text_sm().font_semibold().muted().w(112);
+                        ui.text("操作").text_sm().font_semibold().muted().w(52);
+                    });
+
+                ui.separator();
+
+                if self.mapping_view.flat_rows.is_empty() {
+                    ui.column().fill().center().gap(6).children(|ui| {
+                        ui.text(if self.mapping_view.groups.is_empty() {
+                            "暂无启用表字段"
+                        } else {
+                            "没有匹配的字段"
+                        })
+                        .muted();
+                        if !self.mapping_view.groups.is_empty()
+                            && ui.button("清空筛选条件").outline().small().clicked()
+                        {
+                            self.mapping_view.query.clear();
+                            self.mapping_view.only_shared = false;
+                            self.mapping_view.status_filter = StatusFilter::All;
+                            filter_dirty = true;
+                        }
+                    });
+                } else {
+                    let row_count = self.mapping_view.flat_rows.len();
+                    let sources = &self.sources;
+                    let view = &mut self.mapping_view;
+                    ui.list(row_count).fill().row_height(40).show(|ui, index| {
+                        let flat = view.flat_rows[index].clone();
+                        match flat {
+                            FlatRow::Group(group_index) => {
+                                let group = &view.groups[group_index];
+                                let key = group_key(group);
+                                let expanded = view.expanded.contains(&key);
+                                let table_count = distinct_table_count(&group.members);
+                                let (enabled_count, total_members) =
+                                    enabled_stats(sources, &group.members);
+                                let all_enabled = enabled_count == total_members;
+                                let none_enabled = enabled_count == 0;
+                                let partial = !all_enabled && !none_enabled;
+                                let has_conflict = group
+                                    .members
+                                    .iter()
+                                    .any(|field| view.conflicts.contains(field));
+                                let current_transform = uniform_transform(sources, &group.members);
+                                let is_default = all_enabled
+                                    && current_transform == Some(TransformOp::None)
+                                    && group.name == group.target;
+                                let output_pos =
+                                    header_positions.get(&header_key(&group.target)).copied();
+                                let row_bg = if none_enabled {
+                                    theme.muted
+                                } else {
+                                    theme.surface
+                                };
+
+                                ui.key(("group", &key), |ui| {
+                                    ui.column().fill().bg(row_bg).children(|ui| {
+                                        ui.row()
+                                            .fill()
+                                            .px(12)
+                                            .gap(8)
+                                            .items_center()
+                                            .children(|ui| {
+                                                // Expand button
+                                                if ui
+                                                    .button(if expanded {
+                                                        "收起来源"
+                                                    } else {
+                                                        "展开来源"
+                                                    })
+                                                    .icon(if expanded {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    })
+                                                    .icon_only()
+                                                    .ghost()
+                                                    .small()
+                                                    .w(28)
+                                                    .tooltip(if expanded {
+                                                        "收起来源表详情"
+                                                    } else {
+                                                        "展开查看来源表、单个开关与拆出改名"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    toggle_expand = Some(key.clone());
+                                                }
+
+                                                // Source field name + badges
+                                                ui.row()
+                                                    .w_fill()
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        let name = ui
+                                                            .text(&group.name)
+                                                            .text_sm()
+                                                            .truncate()
+                                                            .w_fill()
+                                                            .tooltip(&group.name);
+                                                        if none_enabled {
+                                                            name.muted();
+                                                        } else {
+                                                            name.font_semibold();
+                                                        }
+                                                        if has_conflict {
+                                                            ui.badge("冲突").danger().tooltip(
+                                                                "同表存在重复目标字段，请改名或关闭其中一列",
+                                                            );
+                                                        }
+                                                    });
+
+                                                // Source count
+                                                ui.row().w(58).items_center().children(|ui| {
+                                                    ui.badge(format_args!("{table_count} 张"))
+                                                        .tooltip(format_args!(
+                                                            "{table_count} 张表 · {} 个来源列",
+                                                            group.members.len()
+                                                        ));
+                                                });
+
+                                                // Inline output order ↑ ↓
+                                                ui.row()
+                                                    .w(60)
+                                                    .gap(2)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        let can_up =
+                                                            !busy && output_pos.is_some_and(|p| p > 0);
+                                                        let can_down = !busy
+                                                            && output_pos
+                                                                .is_some_and(|p| p + 1 < header_len);
+                                                        if ui
+                                                            .button(format_args!(
+                                                                "上移输出字段：{}",
+                                                                group.target
+                                                            ))
+                                                            .icon(IconName::ArrowUp)
+                                                            .icon_only()
+                                                            .ghost()
+                                                            .small()
+                                                            .tooltip("在输出列中上移")
+                                                            .disabled(!can_up)
+                                                            .clicked()
+                                                        {
+                                                            if let Some(pos) = output_pos {
+                                                                actions.push(
+                                                                    MappingAction::MoveOutputColumn {
+                                                                        from: pos,
+                                                                        to: pos - 1,
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                        if ui
+                                                            .button(format_args!(
+                                                                "下移输出字段：{}",
+                                                                group.target
+                                                            ))
+                                                            .icon(IconName::ArrowDown)
+                                                            .icon_only()
+                                                            .ghost()
+                                                            .small()
+                                                            .tooltip("在输出列中下移")
+                                                            .disabled(!can_down)
+                                                            .clicked()
+                                                        {
+                                                            if let Some(pos) = output_pos {
+                                                                actions.push(
+                                                                    MappingAction::MoveOutputColumn {
+                                                                        from: pos,
+                                                                        to: pos + 1,
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+
+                                                // Inline target field input
+                                                let draft = view
+                                                    .target_drafts
+                                                    .entry(key.clone())
+                                                    .or_insert_with(|| group.target.clone());
+                                                let input_resp = ui
+                                                    .text_input(draft)
+                                                    .aria_label(format_args!(
+                                                        "{} 的目标字段",
+                                                        group.name
+                                                    ))
+                                                    .placeholder("目标字段名")
+                                                    .small()
+                                                    .w_fill()
+                                                    .disabled(busy)
+                                                    .response();
+                                                if input_resp.focused() {
+                                                    next_focused_group = Some(key.clone());
+                                                }
+                                                if input_resp.focused()
+                                                    && ui.key_pressed_on(&input_resp, Key::Escape)
+                                                {
+                                                    *draft = group.target.clone();
+                                                } else if input_resp.submitted() {
+                                                    actions.push(MappingAction::RenameGroup {
+                                                        key: key.clone(),
+                                                        members: group.members.clone(),
+                                                        target: draft.clone(),
+                                                    });
+                                                }
+
+                                                // Prominent enable/exclude Switch!
+                                                ui.row().w(88).items_center().children(|ui| {
+                                                    let mut switch_on = all_enabled;
+                                                    let label = if all_enabled {
+                                                        "保留"
+                                                    } else if partial {
+                                                        "部分"
+                                                    } else {
+                                                        "排除"
+                                                    };
+                                                    if ui
+                                                        .switch(&mut switch_on, label)
+                                                        .aria_label(format_args!(
+                                                            "启用字段：{}",
+                                                            group.name
+                                                        ))
+                                                        .tooltip(if all_enabled {
+                                                            "已保留：点击关闭以排除该字段"
+                                                        } else if partial {
+                                                            "部分来源启用：点击全部保留（展开可单独控制每个来源）"
+                                                        } else {
+                                                            "已排除：点击打开以保留该字段"
+                                                        })
+                                                        .disabled(busy)
+                                                        .changed()
+                                                    {
+                                                        actions.push(MappingAction::ToggleGroup {
+                                                            key: key.clone(),
+                                                            members: group.members.clone(),
+                                                            enabled: switch_on,
+                                                        });
+                                                    }
+                                                });
+
+                                                // Inline transform select (applies immediately)
+                                                let mut chosen = current_transform;
+                                                let choices = if current_transform.is_none() {
+                                                    &TRANSFORMS[..]
+                                                } else {
+                                                    &TRANSFORMS[1..]
+                                                };
+                                                if ui
+                                                    .select(&mut chosen, choices)
+                                                    .aria_label(format_args!(
+                                                        "{} 的清洗规则",
+                                                        group.name
+                                                    ))
+                                                    .small()
+                                                    .w(112)
+                                                    .disabled(busy)
+                                                    .changed()
+                                                {
+                                                    if let Some(op) = chosen {
+                                                        actions.push(
+                                                            MappingAction::TransformGroup {
+                                                                members: group.members.clone(),
+                                                                transform: op,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+
+                                                // Inline reset button
+                                                if ui
+                                                    .button("恢复")
+                                                    .ghost()
+                                                    .small()
+                                                    .w(52)
+                                                    .tooltip("恢复为源字段名、保留并清除清洗规则")
+                                                    .disabled(busy || is_default)
+                                                    .clicked()
+                                                {
+                                                    actions.push(MappingAction::ResetGroup {
+                                                        key: key.clone(),
+                                                        members: group.members.clone(),
+                                                    });
+                                                }
+                                            });
+                                        ui.separator();
+                                    });
+                                });
+                            }
+                            FlatRow::ExpandToolbar(group_index) => {
+                                let group = &view.groups[group_index];
+                                let key = group_key(group);
+                                let table_count = distinct_table_count(&group.members);
+                                let total_members = group.members.len();
+                                let checked_count = view
+                                    .checked_sources
+                                    .get(&key)
+                                    .map_or(0, BTreeSet::len);
+                                ui.key(("expand-bar", &key), |ui| {
+                                    ui.column().fill().bg_muted().children(|ui| {
+                                        ui.row()
+                                            .fill()
+                                            .px(12)
+                                            .gap(8)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.column().w(24).children(|_| {});
+                                                ui.column()
+                                                    .w(2)
+                                                    .h(20)
+                                                    .bg(theme.accent)
+                                                    .children(|_| {});
+                                                ui.text(format_args!(
+                                                    "{table_count} 张表 · {total_members} 个来源字段"
+                                                ))
+                                                .text_sm()
+                                                .muted();
+                                                if total_members > 1 {
+                                                    ui.text("（可单独改名、单独开关，或勾选多个后拆出）")
+                                                        .text_sm()
+                                                        .muted();
+                                                }
+                                                ui.spacer();
+                                                if total_members > 1 {
+                                                    let split_label = if checked_count > 0 {
+                                                        format!("拆出并改名（{checked_count}）")
+                                                    } else {
+                                                        "拆出并改名".to_owned()
+                                                    };
+                                                    let can_split = !busy
+                                                        && checked_count > 0
+                                                        && checked_count < total_members;
+                                                    if ui
+                                                        .button(split_label)
+                                                        .outline()
+                                                        .small()
+                                                        .tooltip("勾选部分来源后，拆分为独立的目标字段")
+                                                        .disabled(!can_split)
+                                                        .clicked()
+                                                    {
+                                                        let members: Vec<Field> = view
+                                                            .checked_sources
+                                                            .get(&key)
+                                                            .into_iter()
+                                                            .flatten()
+                                                            .copied()
+                                                            .collect();
+                                                        actions.push(MappingAction::OpenSplit {
+                                                            key: key.clone(),
+                                                            group_name: group.name.clone(),
+                                                            group_target: group.target.clone(),
+                                                            members,
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        ui.separator();
+                                    });
+                                });
+                            }
+                            FlatRow::SourceMember { group_index, field } => {
+                                let group = &view.groups[group_index];
+                                let key = group_key(group);
+                                let multi = group.members.len() > 1;
+                                let (table_index, field_index) = field;
+                                let table = &sources[table_index];
+                                let mapping = &table.mappings[field_index];
+                                let conflict = view.conflicts.contains(&field);
+                                let name = table.display_name();
+
+                                ui.key(("member", &key, field), |ui| {
+                                    ui.column().fill().bg_muted().children(|ui| {
+                                        ui.row()
+                                            .fill()
+                                            .px(12)
+                                            .gap(8)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.column().w(24).children(|_| {});
+                                                ui.column()
+                                                    .w(2)
+                                                    .h(22)
+                                                    .bg(if conflict {
+                                                        theme.danger
+                                                    } else {
+                                                        theme.border_strong
+                                                    })
+                                                    .children(|_| {});
+
+                                                if multi {
+                                                    let mut checked = view
+                                                        .checked_sources
+                                                        .get(&key)
+                                                        .is_some_and(|set| set.contains(&field));
+                                                    if ui
+                                                        .checkbox(&mut checked, "")
+                                                        .aria_label(format_args!(
+                                                            "选择来源：{name} 第 {} 列",
+                                                            mapping.source_index + 1
+                                                        ))
+                                                        .tooltip("勾选用于「拆出并改名」")
+                                                        .disabled(busy)
+                                                        .changed()
+                                                    {
+                                                        let set = view
+                                                            .checked_sources
+                                                            .entry(key.clone())
+                                                            .or_default();
+                                                        if checked {
+                                                            set.insert(field);
+                                                        } else {
+                                                            set.remove(&field);
+                                                        }
+                                                    }
+                                                }
+
+                                                ui.text(&name)
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .w_fill()
+                                                    .tooltip(format_args!(
+                                                        "{name} · 第 {} 列 · 当前目标：{}",
+                                                        mapping.source_index + 1,
+                                                        mapping.target_name
+                                                    ));
+                                                ui.text(format_args!(
+                                                    "第 {} 列",
+                                                    mapping.source_index + 1
+                                                ))
+                                                .text_sm()
+                                                .mono()
+                                                .muted();
+                                                if conflict {
+                                                    ui.badge("同表重复").danger().tooltip(
+                                                        "同一张表的多个启用列指向相同目标",
+                                                    );
+                                                }
+
+                                                if multi {
+                                                    let draft = view
+                                                        .source_target_drafts
+                                                        .entry(field)
+                                                        .or_insert_with(|| {
+                                                            mapping.target_name.clone()
+                                                        });
+                                                    let resp = ui
+                                                        .text_input(draft)
+                                                        .aria_label(format_args!(
+                                                            "{name} 的目标字段"
+                                                        ))
+                                                        .placeholder("单独改名")
+                                                        .small()
+                                                        .w(180)
+                                                        .disabled(busy)
+                                                        .response();
+                                                    if resp.focused() {
+                                                        next_focused_source = Some(field);
+                                                    }
+                                                    if resp.focused()
+                                                        && ui.key_pressed_on(&resp, Key::Escape)
+                                                    {
+                                                        *draft = mapping.target_name.clone();
+                                                    } else if resp.submitted() {
+                                                        actions.push(MappingAction::RenameMember {
+                                                            group_key: key.clone(),
+                                                            field,
+                                                            target: draft.clone(),
+                                                        });
+                                                    }
+                                                }
+
+                                                // Per-source switch
+                                                let mut member_enabled = mapping.enabled;
+                                                let member_label = if member_enabled {
+                                                    "保留"
+                                                } else {
+                                                    "排除"
+                                                };
+                                                ui.row().w(88).items_center().children(|ui| {
+                                                    if ui
+                                                        .switch(&mut member_enabled, member_label)
+                                                        .aria_label(format_args!(
+                                                            "启用来源列：{name} 第 {} 列",
+                                                            mapping.source_index + 1
+                                                        ))
+                                                        .disabled(busy)
+                                                        .changed()
+                                                    {
+                                                        actions.push(MappingAction::ToggleMember {
+                                                            field,
+                                                            enabled: member_enabled,
+                                                        });
+                                                    }
+                                                });
+
+                                                if ui
+                                                    .button("预览")
+                                                    .icon(IconName::Eye)
+                                                    .ghost()
+                                                    .small()
+                                                    .w(64)
+                                                    .tooltip(format_args!("预览源表 {name}"))
+                                                    .disabled(busy)
+                                                    .clicked()
+                                                {
+                                                    actions.push(MappingAction::PreviewSource(
+                                                        table_index,
+                                                    ));
+                                                }
+                                            });
+                                        ui.separator();
+                                    });
+                                });
+                            }
+                        }
+                    });
+                }
             });
-        if let Some(table) = preview {
-            self.show_source_preview(ui, table, false);
-            return;
-        }
-        let target = view.target.clone();
-        let change = if rename {
-            Some(Change::Rename(&target))
-        } else if let Some(transform) = transform {
-            Some(Change::Transform(transform))
-        } else if reset {
-            Some(Change::Reset)
-        } else {
-            enabled.map(Change::Enabled)
-        };
-        if let Some(change) = change {
-            let scoped = !view.checked_members.is_empty();
-            let fields: Vec<_> = view
-                .matching
-                .iter()
-                .filter_map(|&(position, field)| {
-                    (view.checked_members.is_empty() || view.checked_members.contains(&position))
-                        .then_some(field)
-                })
-                .collect();
-            match workspace::apply_fields(&mut self.sources, &mut self.options, &fields, change) {
-                Ok(()) => {
-                    self.error = None;
-                    self.status = format!("已更新 {} 个来源字段", fields.len());
-                    self.refresh_plan();
-                    let target_field = fields.first().copied();
-                    if !self.mapping_view.select_field(&self.sources, target_field)
-                        && self.mapping_view.only_shared
+
+        // Commit inline target rename on blur (matching Vue @change behavior).
+        let prev_group_focus = self.mapping_view.focused_group_input.clone();
+        self.mapping_view.focused_group_input = next_focused_group.clone();
+        if let Some(prev_key) = prev_group_focus {
+            if next_focused_group.as_ref() != Some(&prev_key)
+                && !actions
+                    .iter()
+                    .any(|action| matches!(action, MappingAction::RenameGroup { key, .. } if *key == prev_key))
+            {
+                if let Some(draft) = self.mapping_view.target_drafts.get(&prev_key).cloned() {
+                    if let Some(group) = self
+                        .mapping_view
+                        .groups
+                        .iter()
+                        .find(|group| group_key(group) == prev_key)
                     {
-                        self.mapping_view.only_shared = false;
-                        self.mapping_view.filter_to(&self.sources, target_field);
-                    }
-                    if scoped {
-                        self.mapping_view.restore_scope(&fields);
+                        if draft.trim() != group.target.trim() {
+                            actions.push(MappingAction::RenameGroup {
+                                key: prev_key,
+                                members: group.members.clone(),
+                                target: draft,
+                            });
+                        }
                     }
                 }
-                Err(error) => self.report_error(error.to_string()),
+            }
+        }
+
+        let prev_source_focus = self.mapping_view.focused_source_input;
+        self.mapping_view.focused_source_input = next_focused_source;
+        if let Some(prev_field) = prev_source_focus {
+            if next_focused_source != Some(prev_field)
+                && !actions
+                    .iter()
+                    .any(|action| matches!(action, MappingAction::RenameMember { field, .. } if *field == prev_field))
+            {
+                if let Some(draft) = self.mapping_view.source_target_drafts.get(&prev_field).cloned()
+                {
+                    if let Some(mapping) = self
+                        .sources
+                        .get(prev_field.0)
+                        .and_then(|table| table.mappings.get(prev_field.1))
+                    {
+                        if draft.trim() != mapping.target_name.trim() {
+                            let group_key = (
+                                header_key(&mapping.source_name),
+                                header_key(&mapping.target_name),
+                            );
+                            actions.push(MappingAction::RenameMember {
+                                group_key,
+                                field: prev_field,
+                                target: draft,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(key) = toggle_expand {
+            self.mapping_view.toggle_expanded(key);
+        }
+        if filter_dirty {
+            self.mapping_view.filter(&self.sources);
+        }
+        for action in actions {
+            self.apply_mapping_action(ui, action);
+        }
+    }
+
+    fn apply_mapping_action(&mut self, ui: &mut Ui<'_>, action: MappingAction) {
+        match action {
+            MappingAction::ToggleGroup {
+                key,
+                members,
+                enabled,
+            } => {
+                self.mapping_view.target_drafts.remove(&key);
+                match workspace::apply_fields(
+                    &mut self.sources,
+                    &mut self.options,
+                    &members,
+                    Change::Enabled(enabled),
+                ) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = if enabled {
+                            format!("已保留字段（{} 个来源）", members.len())
+                        } else {
+                            format!("已排除字段（{} 个来源）", members.len())
+                        };
+                        self.refresh_plan();
+                    }
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            MappingAction::ToggleMember { field, enabled } => {
+                match workspace::apply_fields(
+                    &mut self.sources,
+                    &mut self.options,
+                    &[field],
+                    Change::Enabled(enabled),
+                ) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = if enabled {
+                            "已保留该来源列".into()
+                        } else {
+                            "已排除该来源列".into()
+                        };
+                        self.refresh_plan();
+                    }
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            MappingAction::RenameGroup {
+                key,
+                members,
+                target,
+            } => {
+                self.mapping_view.target_drafts.remove(&key);
+                let trimmed = target.trim();
+                if trimmed.is_empty() {
+                    self.status =
+                        "目标字段不能为空；如需排除该字段，请关闭「保留/排除」开关".into();
+                    return;
+                }
+                let was_expanded = self.mapping_view.expanded.contains(&key);
+                let new_key = (key.0.clone(), header_key(trimmed));
+                match workspace::apply_fields(
+                    &mut self.sources,
+                    &mut self.options,
+                    &members,
+                    Change::Rename(trimmed),
+                ) {
+                    Ok(()) => {
+                        self.error = None;
+                        if was_expanded {
+                            self.mapping_view.expanded.remove(&key);
+                            self.mapping_view.expanded.insert(new_key);
+                        }
+                        self.status = format!("已将目标字段改为「{trimmed}」");
+                        self.refresh_plan();
+                    }
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            MappingAction::RenameMember {
+                group_key,
+                field,
+                target,
+            } => {
+                self.mapping_view.source_target_drafts.remove(&field);
+                let trimmed = target.trim();
+                if trimmed.is_empty() {
+                    self.status = "目标字段不能为空".into();
+                    return;
+                }
+                let changed_target = header_key(trimmed) != group_key.1;
+                match workspace::apply_fields(
+                    &mut self.sources,
+                    &mut self.options,
+                    &[field],
+                    Change::Rename(trimmed),
+                ) {
+                    Ok(()) => {
+                        self.error = None;
+                        if changed_target && self.mapping_view.only_shared {
+                            self.mapping_view.only_shared = false;
+                        }
+                        self.status = format!("已将该来源列目标改为「{trimmed}」");
+                        self.refresh_plan();
+                    }
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            MappingAction::TransformGroup { members, transform } => {
+                match workspace::apply_fields(
+                    &mut self.sources,
+                    &mut self.options,
+                    &members,
+                    Change::Transform(transform),
+                ) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = format!("已更新 {} 个来源列的清洗规则", members.len());
+                        self.refresh_plan();
+                    }
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            MappingAction::ResetGroup { key, members } => {
+                self.mapping_view.target_drafts.remove(&key);
+                match workspace::apply_fields(
+                    &mut self.sources,
+                    &mut self.options,
+                    &members,
+                    Change::Reset,
+                ) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = "已恢复默认字段设置".into();
+                        self.refresh_plan();
+                    }
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            MappingAction::BulkEnabled { members, enabled } => {
+                if members.is_empty() {
+                    return;
+                }
+                match workspace::apply_fields(
+                    &mut self.sources,
+                    &mut self.options,
+                    &members,
+                    Change::Enabled(enabled),
+                ) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = if enabled {
+                            "已全部保留当前列表字段".into()
+                        } else {
+                            "已全部排除当前列表字段".into()
+                        };
+                        self.refresh_plan();
+                    }
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            MappingAction::MoveOutputColumn { from, to } => {
+                if from < self.headers.len() && to < self.headers.len() {
+                    self.options.output_order = self.headers.clone();
+                    self.options.output_order.swap(from, to);
+                    self.status = format!("已调整输出列「{}」的顺序", self.headers[from]);
+                    self.refresh_plan();
+                }
+            }
+            MappingAction::ResetOrder => {
+                self.options.output_order.clear();
+                self.status = "已恢复默认输出列顺序".into();
+                self.refresh_plan();
+            }
+            MappingAction::PreviewSource(table_index) => {
+                self.show_source_preview(ui, table_index, false);
+            }
+            MappingAction::OpenSplit {
+                key,
+                group_name,
+                group_target,
+                members,
+            } => {
+                self.mapping_view.split_dialog = SplitDialogState {
+                    group_key: Some(key),
+                    group_name,
+                    group_target,
+                    members,
+                    target: String::new(),
+                };
+                ui.open_dialog("split-field");
             }
         }
     }
 
-    fn output_order(&mut self, ui: &mut Ui<'_>, busy: bool, fixed_width: Option<f32>) {
+    pub(super) fn mapping_dialogs(&mut self, ui: &mut Ui<'_>) {
+        if self.mapping_view.split_dialog.group_key.is_none() {
+            return;
+        }
+        let busy = self.is_busy();
+        let mut confirm = false;
+        let mut cancel = false;
+        let count = self.mapping_view.split_dialog.members.len();
+        let group_name = self.mapping_view.split_dialog.group_name.clone();
+        ui.dialog("split-field").title("拆出并改名").children(|ui| {
+            ui.text(format_args!(
+                "已选择 {count} 个来源字段，将从「{group_name}」拆出为独立目标字段："
+            ))
+            .text_sm()
+            .muted();
+            let input = ui
+                .text_input(&mut self.mapping_view.split_dialog.target)
+                .placeholder("请输入新的目标字段名")
+                .aria_label("拆分后的目标字段名")
+                .autofocus()
+                .w_fill()
+                .disabled(busy)
+                .response();
+            if input.submitted() && !busy {
+                confirm = true;
+            }
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui.button("取消").ghost().clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .button("确定拆出")
+                    .primary()
+                    .disabled(busy || count == 0)
+                    .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        });
+
+        if cancel {
+            ui.close_dialog("split-field");
+            self.mapping_view.split_dialog = SplitDialogState::default();
+        } else if confirm {
+            let trimmed = self.mapping_view.split_dialog.target.trim().to_owned();
+            if trimmed.is_empty() {
+                self.status = "请输入拆分后的目标字段名".into();
+                return;
+            }
+            if header_key(&trimmed) == header_key(&self.mapping_view.split_dialog.group_target) {
+                self.status = "请使用与当前目标不同的字段名".into();
+                return;
+            }
+            let members = self.mapping_view.split_dialog.members.clone();
+            let group_key = self.mapping_view.split_dialog.group_key.clone();
+            match workspace::apply_fields(
+                &mut self.sources,
+                &mut self.options,
+                &members,
+                Change::Rename(&trimmed),
+            ) {
+                Ok(()) => {
+                    self.error = None;
+                    if let Some(key) = group_key {
+                        self.mapping_view.checked_sources.remove(&key);
+                    }
+                    self.mapping_view.only_shared = false;
+                    self.mapping_view.split_dialog = SplitDialogState::default();
+                    self.status = format!("已将 {} 个来源字段拆出为「{trimmed}」", members.len());
+                    ui.close_dialog("split-field");
+                    self.refresh_plan();
+                }
+                Err(error) => self.report_error(error.to_string()),
+            }
+        } else if !ui.is_dialog_open("split-field") {
+            self.mapping_view.split_dialog = SplitDialogState::default();
+        }
+    }
+
+    fn intersection_order(&mut self, ui: &mut Ui<'_>, busy: bool) {
         let mut move_to = None;
         let mut reset = false;
-        let view = &mut self.mapping_view;
         let len = self.headers.len();
-        view.order_selected = view.order_selected.filter(|index| *index < len);
-        let columns = [
-            TableColumn::new("#").w(38),
-            TableColumn::new("输出列").w_fill(),
-        ];
-        let style = ui.theme();
-        let container = match fixed_width {
-            Some(width) => ui.column().w(width).h_fill(),
-            None => ui.column().fill(),
-        };
-        container
-            .gap(8)
-            .p(12)
-            .bg(style.surface)
+        ui.column()
+            .fill()
+            .bg_surface()
             .bordered()
             .rounded_lg()
             .children(|ui| {
-                ui.row().w_fill().gap(4).items_center().children(|ui| {
-                    ui.text(format_args!("输出列 ({len})"))
-                        .text_sm()
-                        .font_semibold();
-                    ui.spacer();
-                    if let Some(index) = view.order_selected {
-                        if ui
-                            .button("上移")
-                            .icon(IconName::ArrowUp)
-                            .icon_only()
-                            .outline()
+                ui.row()
+                    .w_fill()
+                    .px(14)
+                    .py(10)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(format_args!("输出字段 ({len})"))
+                            .text_sm()
+                            .font_semibold();
+                        ui.text("列名交集模式仅保留所有启用表共同拥有的列，可直接上下调整输出顺序")
+                            .text_sm()
+                            .muted();
+                        ui.spacer();
+                        reset = ui
+                            .button("重置顺序")
+                            .ghost()
                             .small()
-                            .tooltip("上移此列")
-                            .disabled(busy || index == 0)
-                            .clicked()
-                        {
-                            move_to = Some((index, index - 1));
-                        }
-                        if ui
-                            .button("下移")
-                            .icon(IconName::ArrowDown)
-                            .icon_only()
-                            .outline()
-                            .small()
-                            .tooltip("下移此列")
-                            .disabled(busy || index + 1 >= len)
-                            .clicked()
-                        {
-                            move_to = Some((index, index + 1));
-                        }
-                    }
-                    reset = ui
-                        .button("重置")
-                        .ghost()
-                        .small()
-                        .tooltip("恢复默认列顺序")
-                        .disabled(busy || self.options.output_order.is_empty())
-                        .clicked();
-                });
+                            .tooltip("恢复默认列顺序")
+                            .disabled(busy || self.options.output_order.is_empty())
+                            .clicked();
+                    });
+                ui.separator();
                 if self.headers.is_empty() {
                     ui.column().fill().center().children(|ui| {
-                        ui.text("暂无可输出列").text_sm().muted();
+                        ui.text("暂无共同输出字段").text_sm().muted();
                     });
                 } else {
-                    ui.table(&columns, self.headers.len())
-                        .h_fill()
-                        .selected(&mut view.order_selected)
-                        .show(|row, index| {
-                            row.text(index + 1).mono().muted();
-                            row.text(&self.headers[index]).tooltip(&self.headers[index]);
+                    ui.list(len).fill().row_height(38).show(|ui, index| {
+                        let header = &self.headers[index];
+                        ui.key(("inter", header), |ui| {
+                            ui.column().fill().children(|ui| {
+                                ui.row().fill().px(14).gap(8).items_center().children(|ui| {
+                                    ui.text(index + 1).w(32).text_sm().mono().muted();
+                                    ui.text(header)
+                                        .text_sm()
+                                        .w_fill()
+                                        .truncate()
+                                        .tooltip(header);
+                                    if ui
+                                        .button(format_args!("上移输出字段：{header}"))
+                                        .icon(IconName::ArrowUp)
+                                        .icon_only()
+                                        .outline()
+                                        .small()
+                                        .tooltip("上移此列")
+                                        .disabled(busy || index == 0)
+                                        .clicked()
+                                    {
+                                        move_to = Some((index, index - 1));
+                                    }
+                                    if ui
+                                        .button(format_args!("下移输出字段：{header}"))
+                                        .icon(IconName::ArrowDown)
+                                        .icon_only()
+                                        .outline()
+                                        .small()
+                                        .tooltip("下移此列")
+                                        .disabled(busy || index + 1 >= len)
+                                        .clicked()
+                                    {
+                                        move_to = Some((index, index + 1));
+                                    }
+                                });
+                                ui.separator();
+                            });
                         });
+                    });
                 }
             });
         if let Some((from, to)) = move_to {
             self.options.output_order = self.headers.clone();
             self.options.output_order.swap(from, to);
-            view.order_selected = Some(to);
             self.refresh_plan();
         } else if reset {
             self.options.output_order.clear();
-            view.order_selected = None;
             self.refresh_plan();
         }
     }
@@ -815,7 +1597,7 @@ mod tests {
     }
 
     #[test]
-    fn mapping_view_detects_conflicts_and_keeps_split_field_visible_under_only_shared() {
+    fn mapping_view_detects_conflicts_and_flattens_expanded_source_rows() {
         let directory = tempfile::tempdir().unwrap();
         let a_path = directory.path().join("a.csv");
         let b_path = directory.path().join("b.csv");
@@ -824,7 +1606,7 @@ mod tests {
         let mut a = scan::scan_file(&a_path).unwrap().0.remove(0);
         a.mappings[1].target_name = "金额".into();
         let b = scan::scan_file(&b_path).unwrap().0.remove(0);
-        let mut tables = vec![a, b];
+        let tables = vec![a, b];
 
         let mut view = MappingView {
             only_shared: true,
@@ -834,17 +1616,115 @@ mod tests {
         view.rebuild(&tables, &headers, MergeMode::Manual);
         assert!(view.conflicts.contains(&(0, 0)));
         assert!(view.conflicts.contains(&(0, 1)));
+        assert_eq!(view.flat_rows.len(), 1);
 
-        tables[0].mappings[1].target_name = "备注".into();
-        let mut options = crate::model::MergeOptions::default();
-        workspace::apply_fields(&mut tables, &mut options, &[(1, 0)], Change::Rename("实收"))
-            .unwrap();
-        let headers = crate::model::build_output_plan(&tables, &options).headers;
-        view.rebuild(&tables, &headers, MergeMode::Manual);
-        assert!(!view.select_field(&tables, Some((1, 0))));
-        view.only_shared = false;
-        view.filter_to(&tables, Some((1, 0)));
-        assert_eq!(view.target, "实收");
-        assert_eq!(view.matching.len(), 1);
+        let key = group_key(&view.groups[view.visible[0]]);
+        view.toggle_expanded(key);
+        // 1 group row + 1 expand toolbar + 2 source member rows
+        assert_eq!(view.flat_rows.len(), 4);
+    }
+
+    #[test]
+    fn mapping_page_renders_inline_switches_for_every_field_and_toggles_exclude() {
+        use cpui::{accesskit::Role, Context, Offscreen, Theme};
+
+        let directory = tempfile::tempdir().unwrap();
+        let a_path = directory.path().join("a.csv");
+        std::fs::write(&a_path, "姓名,金额,备注\n甲,100,ok\n").unwrap();
+        let table = scan::scan_file(&a_path).unwrap().0.remove(0);
+
+        let mut app = SheetForge::default();
+        app.replace_workspace(vec![table], crate::model::MergeOptions::default());
+        app.page = Page::Mapping;
+
+        let mut target = Offscreen::new(1200.0, 760.0, 1.0).unwrap();
+        let mut context = Context::new(Theme::light());
+        context.frame(&mut target, &mut app);
+
+        let switches: Vec<(String, Option<cpui::accesskit::Toggled>)> = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| node.role() == Role::Switch)
+            .map(|(_, node)| (node.label().unwrap_or_default().to_owned(), node.toggled()))
+            .collect();
+        // 3 top rules switches + 3 field enable switches
+        assert!(
+            switches.len() >= 6,
+            "expected >= 6 switches (3 rules + 3 fields), got {switches:?}"
+        );
+        for field in ["姓名", "金额", "备注"] {
+            assert!(
+                switches.iter().any(|(label, toggled)| label.contains(field)
+                    && *toggled == Some(cpui::accesskit::Toggled::True)),
+                "missing ON switch for field {field} in {switches:?}"
+            );
+        }
+
+        // Exclude "备注" and verify switch reflects OFF and status filter works.
+        app.sources[0].mappings[2].enabled = false;
+        app.refresh_plan();
+        context.frame(&mut target, &mut app);
+        let switches_after: Vec<(String, Option<cpui::accesskit::Toggled>)> = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| node.role() == Role::Switch)
+            .map(|(_, node)| (node.label().unwrap_or_default().to_owned(), node.toggled()))
+            .collect();
+        assert!(
+            switches_after
+                .iter()
+                .any(|(label, toggled)| label.contains("备注")
+                    && *toggled == Some(cpui::accesskit::Toggled::False)),
+            "expected OFF switch for excluded field 备注 in {switches_after:?}"
+        );
+        assert_eq!(app.mapping_view.counts(&app.sources), (3, 2, 1));
+    }
+
+    #[test]
+    fn expanded_multi_source_group_shows_per_source_switches_and_partial_state() {
+        use cpui::{accesskit::Role, Context, Offscreen, Theme};
+
+        let directory = tempfile::tempdir().unwrap();
+        let a_path = directory.path().join("a.csv");
+        let b_path = directory.path().join("b.csv");
+        std::fs::write(&a_path, "金额,备注\n100,a\n").unwrap();
+        std::fs::write(&b_path, "金额,备注\n200,b\n").unwrap();
+        let a = scan::scan_file(&a_path).unwrap().0.remove(0);
+        let mut b = scan::scan_file(&b_path).unwrap().0.remove(0);
+        // Disable 金额 only in table b -> partial state
+        b.mappings[0].enabled = false;
+
+        let mut app = SheetForge::default();
+        app.replace_workspace(vec![a, b], crate::model::MergeOptions::default());
+        app.page = Page::Mapping;
+        let amount_key = group_key(&app.mapping_view.groups[0]);
+        app.mapping_view.toggle_expanded(amount_key);
+
+        let mut target = Offscreen::new(1200.0, 760.0, 1.0).unwrap();
+        let mut context = Context::new(Theme::light());
+        context.frame(&mut target, &mut app);
+
+        let switches: Vec<(String, Option<cpui::accesskit::Toggled>)> = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| node.role() == Role::Switch)
+            .map(|(_, node)| (node.label().unwrap_or_default().to_owned(), node.toggled()))
+            .collect();
+        // Top 3 rules + 2 field rows + 2 expanded member rows = 7 switches
+        assert!(
+            switches.len() >= 7,
+            "expected >= 7 switches including expanded per-source switches, got {switches:?}"
+        );
+        assert!(switches
+            .iter()
+            .any(|(label, toggled)| label.contains("a.csv")
+                && *toggled == Some(cpui::accesskit::Toggled::True)));
+        assert!(switches
+            .iter()
+            .any(|(label, toggled)| label.contains("b.csv")
+                && *toggled == Some(cpui::accesskit::Toggled::False)));
     }
 }

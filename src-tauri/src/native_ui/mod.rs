@@ -479,6 +479,7 @@ impl SheetForge {
             "about",
             "warnings",
             "errors",
+            "split-field",
         ]
         .iter()
         .any(|key| ui.is_dialog_open(*key))
@@ -944,6 +945,7 @@ impl App for SheetForge {
         ui.key("dialogs", |ui| {
             self.common_dialogs(ui);
             self.source_dialogs(ui);
+            self.mapping_dialogs(ui);
             self.output_dialogs(ui);
         });
     }
