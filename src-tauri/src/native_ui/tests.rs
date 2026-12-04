@@ -295,6 +295,35 @@ fn flat_shell_exposes_primary_workflow_and_bottom_merge_bar_immediately() {
     assert_eq!(format_count(1_048_575), "1,048,575");
 }
 
+#[test]
+fn update_available_exposes_topbar_button_and_update_dialog() {
+    use cpui::{Context, Offscreen, Theme};
+
+    let mut app = SheetForge::default();
+    app.update.available = Some(crate::updater::UpdateManifest {
+        version: "0.9.0".into(),
+        url: "https://jp.kun.show:8443/sheetforge/releases/0.9.0/SheetForge.exe".into(),
+        sha256: "a".repeat(64),
+        size: 9 * 1024 * 1024,
+    });
+    let mut target = Offscreen::new(1260.0, 820.0, 1.0).unwrap();
+    let mut context = Context::new(Theme {
+        motion: 0.0,
+        ..Theme::light()
+    });
+    context.frame(&mut target, &mut app);
+    let labels: Vec<String> = context
+        .accessibility()
+        .nodes
+        .into_iter()
+        .filter_map(|(_, node)| node.label().map(str::to_owned))
+        .collect();
+    assert!(
+        labels.iter().any(|label| label.contains("发现 v0.9.0")),
+        "missing update indicator button in {labels:?}"
+    );
+}
+
 fn wait(job: Job<Completed>) -> anyhow::Result<Completed> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

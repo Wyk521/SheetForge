@@ -1,6 +1,6 @@
 [package]
 name = "sheetforge"
-version = "0.7.15"
+version = "0.8.0"
 edition = "2021"
 description = "A fast, native Windows GUI for merging Excel and CSV files"
 license = "MIT"
@@ -13,7 +13,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [], optional = true }
 
 [features]
-default = ["legacy-ui"]
+default = ["cpui-ui"]
 legacy-ui = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener"]
 cpui-ui = ["dep:cpui", "dep:open", "dep:rfd"]
 

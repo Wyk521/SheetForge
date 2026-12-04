@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "legacy-ui")]
 use tauri::{AppHandle, Emitter};
 
 const UPDATE_MANIFEST_URL: &str = "https://jp.kun.show:8443/sheetforge/latest.json";
@@ -12,7 +13,7 @@ const MAX_UPDATE_SIZE: u64 = 256 * 1024 * 1024;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UpdateManifest {
     pub version: String,
     pub url: String,
@@ -20,6 +21,7 @@ pub struct UpdateManifest {
     pub size: u64,
 }
 
+#[cfg(feature = "legacy-ui")]
 #[derive(Clone, Serialize)]
 struct UpdateResultDto {
     version: String,
@@ -29,40 +31,72 @@ struct UpdateResultDto {
     newer: bool,
 }
 
+#[cfg(feature = "legacy-ui")]
 #[derive(Clone, Serialize)]
 struct UpdateProgressDto {
     downloaded: u64,
     total: u64,
 }
 
+#[cfg(feature = "legacy-ui")]
 #[derive(Clone, Serialize)]
 struct UpdateFailedDto {
     message: String,
 }
 
+/// Fetches the latest update manifest from the update mirror and reports whether it is newer
+/// than the running executable.
+pub fn check_latest() -> Result<(UpdateManifest, bool)> {
+    let update = fetch_manifest()?;
+    let newer = is_newer_version(&update.version, env!("CARGO_PKG_VERSION"));
+    Ok((update, newer))
+}
+
+/// Downloads, verifies (size + SHA256), replaces the running executable, and launches the new
+/// version. Returns `Ok(())` only after the replacement process has stayed alive past startup;
+/// the caller should then exit cleanly.
+pub fn download_and_replace<F>(update: &UpdateManifest, on_progress: F) -> Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    validate_manifest(update)?;
+    if !is_newer_version(&update.version, env!("CARGO_PKG_VERSION")) {
+        bail!("更新版本无效");
+    }
+    if UPDATE_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        bail!("更新正在进行");
+    }
+    let result = download_and_launch(update, on_progress);
+    if result.is_err() {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
+#[cfg(feature = "legacy-ui")]
 #[tauri::command]
 pub fn check_update(app: AppHandle) {
-    std::thread::spawn(move || {
-        let result = fetch_manifest();
-        match result {
-            Ok(update) => {
-                let newer = is_newer_version(&update.version, env!("CARGO_PKG_VERSION"));
-                let _ = app.emit(
-                    "update-result",
-                    UpdateResultDto {
-                        version: update.version,
-                        url: update.url,
-                        sha256: update.sha256,
-                        size: update.size,
-                        newer,
-                    },
-                );
-            }
-            Err(error) => emit_failure(&app, error),
+    std::thread::spawn(move || match check_latest() {
+        Ok((update, newer)) => {
+            let _ = app.emit(
+                "update-result",
+                UpdateResultDto {
+                    version: update.version,
+                    url: update.url,
+                    sha256: update.sha256,
+                    size: update.size,
+                    newer,
+                },
+            );
         }
+        Err(error) => emit_failure(&app, error),
     });
 }
 
+#[cfg(feature = "legacy-ui")]
 #[tauri::command]
 pub fn install_update(app: AppHandle, update: UpdateManifest) -> Result<(), String> {
     validate_manifest(&update).map_err(|error| format!("{error:#}"))?;
@@ -77,9 +111,21 @@ pub fn install_update(app: AppHandle, update: UpdateManifest) -> Result<(), Stri
     }
 
     std::thread::spawn(move || {
-        if let Err(error) = download_and_restart(&app, &update) {
-            UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-            emit_failure(&app, error);
+        let result = download_and_launch(&update, |downloaded, total| {
+            let _ = app.emit(
+                "update-download-progress",
+                UpdateProgressDto { downloaded, total },
+            );
+        });
+        match result {
+            Ok(()) => {
+                let _ = app.emit("update-installing", ());
+                app.exit(0);
+            }
+            Err(error) => {
+                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+                emit_failure(&app, error);
+            }
         }
     });
     Ok(())
@@ -115,21 +161,27 @@ fn validate_manifest(update: &UpdateManifest) -> Result<()> {
     Ok(())
 }
 
-fn download_and_restart(app: &AppHandle, update: &UpdateManifest) -> Result<()> {
+fn download_and_launch<F>(update: &UpdateManifest, on_progress: F) -> Result<()>
+where
+    F: FnMut(u64, u64),
+{
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, update);
+        let _ = (update, on_progress);
         bail!("自动更新仅支持 Windows 便携版");
     }
 
     #[cfg(target_os = "windows")]
     {
-        download_and_restart_portable(app, update)
+        download_and_restart_portable(update, on_progress)
     }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn download_and_restart_portable(app: &AppHandle, update: &UpdateManifest) -> Result<()> {
+fn download_and_restart_portable<F>(update: &UpdateManifest, mut on_progress: F) -> Result<()>
+where
+    F: FnMut(u64, u64),
+{
     use sha2::{Digest, Sha256};
 
     let current_exe = std::env::current_exe().context("无法确定当前程序路径")?;
@@ -171,13 +223,7 @@ fn download_and_restart_portable(app: &AppHandle, update: &UpdateManifest) -> Re
                 .write_all(&buffer[..read])
                 .context("写入更新文件失败")?;
             hasher.update(&buffer[..read]);
-            let _ = app.emit(
-                "update-download-progress",
-                UpdateProgressDto {
-                    downloaded,
-                    total: update.size,
-                },
-            );
+            on_progress(downloaded, update.size);
         }
         output.flush().context("保存更新文件失败")?;
         output.sync_all().context("保存更新文件失败")?;
@@ -199,9 +245,6 @@ fn download_and_restart_portable(app: &AppHandle, update: &UpdateManifest) -> Re
     drop(output);
 
     let _new_process = replace_and_launch(&current_exe, &staged_exe)?;
-
-    let _ = app.emit("update-installing", ());
-    app.exit(0);
     Ok(())
 }
 
@@ -275,6 +318,7 @@ fn launch_replacement(current_exe: &Path) -> Result<std::process::Child> {
     }
 }
 
+#[cfg(feature = "legacy-ui")]
 fn emit_failure(app: &AppHandle, error: anyhow::Error) {
     let _ = app.emit(
         "update-failed",

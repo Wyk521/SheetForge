@@ -17,7 +17,6 @@ mod native_ui;
 mod performance_tests;
 mod pg_import;
 mod scan;
-#[cfg(feature = "legacy-ui")]
 mod updater;
 
 #[cfg(not(any(feature = "legacy-ui", feature = "cpui-ui")))]

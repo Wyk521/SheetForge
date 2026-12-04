@@ -11,16 +11,20 @@ use crate::{
     config,
     inspect::{self, CheckIssue, IssueLevel, MergedPreview, PreviewTable},
     model::{build_output_plan, MergeOptions, SourceTable},
+    updater,
 };
 use cpui::{
     App, Bitmap, ButtonVariant, Color, Frame, IconName, Locale, Options, Rect, Shortcut, Theme, Ui,
     Window,
 };
 use jobs::{Completed, Destination, DialogKind, FilePicker, Job, Output};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+};
 
 const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xls", "xlsb", "ods", "csv", "tsv"];
-const BUILD_PAGE: &str = "https://github.com/Wyk521/SheetForge/actions/workflows/build-cpui.yml?query=branch%3Acodex%2Fcpui-ui";
+const RELEASES_PAGE: &str = "https://github.com/Wyk521/SheetForge/releases/latest";
 
 pub(super) fn run() -> Result<(), cpui::Error> {
     let app = SheetForge {
@@ -83,6 +87,40 @@ enum JobKind {
     Export,
 }
 
+enum UpdateTask {
+    Check {
+        silent: bool,
+        rx: mpsc::Receiver<anyhow::Result<(updater::UpdateManifest, bool)>>,
+    },
+    Install {
+        progress: Arc<Mutex<(u64, u64)>>,
+        rx: mpsc::Receiver<anyhow::Result<()>>,
+    },
+}
+
+#[derive(Default)]
+struct UpdateState {
+    #[cfg_attr(test, allow(dead_code))]
+    auto_checked: bool,
+    task: Option<UpdateTask>,
+    available: Option<updater::UpdateManifest>,
+    status: String,
+    error: Option<String>,
+    progress: f32,
+    downloaded: u64,
+    total: u64,
+}
+
+impl UpdateState {
+    fn is_checking(&self) -> bool {
+        matches!(self.task, Some(UpdateTask::Check { .. }))
+    }
+
+    fn is_installing(&self) -> bool {
+        matches!(self.task, Some(UpdateTask::Install { .. }))
+    }
+}
+
 #[derive(Default)]
 struct SheetForge {
     page: Page,
@@ -108,6 +146,7 @@ struct SheetForge {
     last_export: Option<PathBuf>,
     settings: config::AppSettings,
     theme: Option<Theme>,
+    update: UpdateState,
 }
 
 impl SheetForge {
@@ -485,6 +524,144 @@ impl SheetForge {
         }
     }
 
+    fn start_update_check(&mut self, ui: &Ui<'_>, silent: bool) {
+        if self.update.task.is_some() {
+            return;
+        }
+        self.update.error = None;
+        if !silent {
+            self.update.status = "正在检查更新…".into();
+        }
+        let waker = ui.waker();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(updater::check_latest)
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("检查更新意外中止")));
+            let _ = tx.send(result);
+            waker.wake();
+        });
+        self.update.task = Some(UpdateTask::Check { silent, rx });
+    }
+
+    fn start_update_install(&mut self, ui: &Ui<'_>) {
+        if self.update.task.is_some() || self.is_busy() {
+            return;
+        }
+        let Some(manifest) = self.update.available.clone() else {
+            return;
+        };
+        self.update.error = None;
+        self.update.progress = 0.0;
+        self.update.downloaded = 0;
+        self.update.total = manifest.size;
+        self.update.status = "正在下载更新…".into();
+        let progress = Arc::new(Mutex::new((0_u64, manifest.size)));
+        let worker_progress = progress.clone();
+        let waker = ui.waker();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                updater::download_and_replace(&manifest, |downloaded, total| {
+                    if let Ok(mut slot) = worker_progress.lock() {
+                        *slot = (downloaded, total);
+                    }
+                    waker.wake();
+                })
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("安装更新意外中止")));
+            let _ = tx.send(result);
+            waker.wake();
+        });
+        self.update.task = Some(UpdateTask::Install { progress, rx });
+    }
+
+    fn poll_update(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(not(test))]
+        if !self.update.auto_checked {
+            self.update.auto_checked = true;
+            self.start_update_check(ui, true);
+        }
+
+        enum Done {
+            Check(bool, anyhow::Result<(updater::UpdateManifest, bool)>),
+            Install(anyhow::Result<()>),
+        }
+
+        let done = match &self.update.task {
+            Some(UpdateTask::Check { silent, rx }) => match rx.try_recv() {
+                Ok(result) => Some(Done::Check(*silent, result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Done::Check(
+                    *silent,
+                    Err(anyhow::anyhow!("检查更新通道已断开")),
+                )),
+            },
+            Some(UpdateTask::Install { progress, rx }) => {
+                if let Ok(slot) = progress.lock() {
+                    self.update.downloaded = slot.0;
+                    self.update.total = slot.1;
+                    self.update.progress = if slot.1 > 0 {
+                        (slot.0 as f32 / slot.1 as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if slot.1 > 0 && slot.0 >= slot.1 {
+                        self.update.status = "正在校验并启动新版本…".into();
+                    }
+                }
+                match rx.try_recv() {
+                    Ok(result) => Some(Done::Install(result)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Done::Install(Err(anyhow::anyhow!("安装更新通道已断开"))))
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let Some(done) = done else { return };
+        self.update.task = None;
+        match done {
+            Done::Check(silent, Ok((manifest, newer))) => {
+                if newer {
+                    self.update.status = format!("发现新版本 v{}", manifest.version);
+                    self.update.error = None;
+                    self.update.available = Some(manifest);
+                    if !silent {
+                        ui.close_dialog("about");
+                        ui.open_dialog("update");
+                    }
+                } else {
+                    self.update.available = None;
+                    self.update.error = None;
+                    self.update.status = "已是最新版本".into();
+                }
+            }
+            Done::Check(silent, Err(error)) => {
+                let msg = format!("{error:#}");
+                config::append_log(&format!("检查更新失败：{msg}"));
+                if !silent {
+                    self.update.status.clear();
+                    self.update.error = Some(msg);
+                }
+            }
+            Done::Install(Ok(())) => {
+                config::append_log("更新替换成功，正在退出旧进程");
+                self.update.progress = 1.0;
+                self.update.status = "正在重启…".into();
+                ui.quit();
+            }
+            Done::Install(Err(error)) => {
+                let msg = format!("{error:#}");
+                config::append_log(&format!("安装更新失败：{msg}"));
+                self.update.progress = 0.0;
+                self.update.status.clear();
+                self.update.error = Some(msg);
+            }
+        }
+    }
+
     fn has_modal(&self, ui: &Ui<'_>) -> bool {
         [
             "source-preview",
@@ -495,6 +672,7 @@ impl SheetForge {
             "replace-xlsx",
             "clear",
             "about",
+            "update",
             "warnings",
             "errors",
             "split-field",
@@ -586,6 +764,18 @@ impl SheetForge {
                     .clicked()
                 {
                     open_profiles = true;
+                }
+                if let Some(update) = &self.update.available {
+                    if ui
+                        .button(format!("发现 v{}", update.version))
+                        .icon(IconName::Download)
+                        .primary()
+                        .small()
+                        .tooltip("点击查看并一键更新到最新版本")
+                        .clicked()
+                    {
+                        ui.open_dialog("update");
+                    }
                 }
                 if ui
                     .button("关于")
@@ -870,17 +1060,50 @@ impl SheetForge {
             self.status = "工作区已清空".into();
             ui.close_dialog("clear");
         }
+        let mut check_update_now = false;
+        let mut open_update_dialog = false;
         ui.dialog("about").title("关于 SheetForge").children(|ui| {
             ui.text(format_args!(
-                "表格合并 {} · CPUI",
+                "表格合并 v{} · CPUI",
                 env!("CARGO_PKG_VERSION")
             ))
             .font_semibold();
             ui.text("本地整理 Excel 与 CSV，并导出到 Excel 或 PostgreSQL。")
                 .muted();
+            if let Some(error) = &self.update.error {
+                let danger = ui.theme().danger;
+                ui.text(format_args!("更新检查失败：{error}"))
+                    .text_sm()
+                    .text_color(danger);
+            } else if !self.update.status.is_empty() {
+                ui.text(&self.update.status).text_sm().muted();
+            }
             ui.row().gap(8).children(|ui| {
-                if ui.button("打开构建页面").outline().clicked() {
-                    if let Err(error) = open::that_detached(BUILD_PAGE) {
+                if let Some(update) = &self.update.available {
+                    if ui
+                        .button(format!("更新至 v{}", update.version))
+                        .primary()
+                        .clicked()
+                    {
+                        open_update_dialog = true;
+                    }
+                } else {
+                    let checking = self.update.is_checking();
+                    if ui
+                        .button(if checking {
+                            "正在检查…"
+                        } else {
+                            "检查更新"
+                        })
+                        .outline()
+                        .disabled(checking || self.update.is_installing())
+                        .clicked()
+                    {
+                        check_update_now = true;
+                    }
+                }
+                if ui.button("打开发布页面").outline().clicked() {
+                    if let Err(error) = open::that_detached(RELEASES_PAGE) {
                         self.report_error(error.to_string());
                     }
                 }
@@ -897,6 +1120,78 @@ impl SheetForge {
                 }
             });
         });
+        if check_update_now {
+            self.start_update_check(ui, false);
+        }
+        if open_update_dialog {
+            ui.close_dialog("about");
+            ui.open_dialog("update");
+        }
+
+        let mut install_now = false;
+        let mut close_update = false;
+        if let Some(manifest) = self.update.available.clone() {
+            let installing = self.update.is_installing();
+            let busy = self.is_busy();
+            let size_mb = manifest.size as f64 / (1024.0 * 1024.0);
+            ui.dialog("update").title("发现新版本").children(|ui| {
+                ui.text(format_args!("v{}（{size_mb:.1} MB）", manifest.version))
+                    .font_bold()
+                    .mono();
+                ui.text("从镜像服务器下载校验后会自动替换并重启软件。")
+                    .text_sm()
+                    .muted();
+                if installing {
+                    ui.progress(f64::from(self.update.progress)).w_fill();
+                    let dl_mb = self.update.downloaded as f64 / (1024.0 * 1024.0);
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.spinner().size(14);
+                        ui.text(format_args!(
+                            "{} {:.0}%（{dl_mb:.1} / {size_mb:.1} MB）",
+                            self.update.status,
+                            self.update.progress * 100.0
+                        ))
+                        .text_sm()
+                        .muted();
+                    });
+                } else if let Some(error) = &self.update.error {
+                    let danger = ui.theme().danger;
+                    ui.text(format_args!("更新失败：{error}"))
+                        .text_sm()
+                        .text_color(danger)
+                        .w_fill();
+                } else if busy {
+                    ui.text("当前有任务正在运行，请完成后再更新。")
+                        .text_sm()
+                        .muted();
+                }
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if !installing && ui.button("稍后再说").ghost().clicked() {
+                        close_update = true;
+                    }
+                    if ui
+                        .button(if installing {
+                            "正在更新…"
+                        } else if self.update.error.is_some() {
+                            "重试更新"
+                        } else {
+                            "立即更新"
+                        })
+                        .primary()
+                        .disabled(installing || busy)
+                        .clicked()
+                    {
+                        install_now = true;
+                    }
+                });
+            });
+        }
+        if close_update {
+            ui.close_dialog("update");
+        }
+        if install_now {
+            self.start_update_install(ui);
+        }
         let mut clear_error = false;
         if let Some(error) = &self.error {
             ui.dialog("errors").title("操作失败").children(|ui| {
@@ -954,6 +1249,7 @@ impl App for SheetForge {
         self.theme = Some(ui.theme());
         self.collect(ui);
         self.file_results(ui);
+        self.poll_update(ui);
         self.handle_shortcuts(ui);
         ui.column().fill().children(|ui| {
             ui.key("top", |ui| self.topbar(ui));
@@ -1001,6 +1297,10 @@ impl App for SheetForge {
     }
 
     fn close_requested(&mut self, _: Window) -> bool {
+        if self.update.is_installing() {
+            self.status = "正在安装软件更新，请稍候自动重启".into();
+            return false;
+        }
         match self.job_kind {
             JobKind::Export => {
                 self.status = "输出任务仍在运行，请先取消或等待完成".into();
