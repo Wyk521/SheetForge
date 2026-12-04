@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(feature = "legacy-ui")]
 mod commands;
 mod config;
 mod database;
@@ -10,13 +11,28 @@ mod inspect;
 mod inspect_similarity;
 mod merge;
 mod model;
+#[cfg(feature = "cpui-ui")]
+mod native_ui;
 #[cfg(test)]
 mod performance_tests;
 mod pg_import;
 mod scan;
+#[cfg(feature = "legacy-ui")]
 mod updater;
 
+#[cfg(not(any(feature = "legacy-ui", feature = "cpui-ui")))]
+compile_error!("Enable legacy-ui or cpui-ui");
+
 fn main() {
+    #[cfg(feature = "cpui-ui")]
+    native_ui::run().expect("无法启动 SheetForge");
+    #[cfg(all(feature = "legacy-ui", not(feature = "cpui-ui")))]
+    run_legacy();
+}
+
+#[cfg(feature = "legacy-ui")]
+#[cfg_attr(feature = "cpui-ui", allow(dead_code))]
+fn run_legacy() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

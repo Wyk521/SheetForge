@@ -1,3 +1,4 @@
 fn main() {
-    tauri_build::build()
+    #[cfg(feature = "legacy-ui")]
+    tauri_build::build();
 }

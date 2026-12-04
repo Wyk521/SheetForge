@@ -1,5 +1,19 @@
 # 表格合并
 
+## CPUI 原生界面分支
+
+`codex/cpui-ui` 分支提供 Rust + CPUI 桌面界面，复用现有表格处理、Excel 导出和 PostgreSQL 导入引擎。数据源、合并规则、预览与输出各有独立页面，JSON 合并方案与既有版本兼容。
+
+在 Windows 或 macOS 上运行 CPUI 版：
+
+```sh
+cargo run --manifest-path src-tauri/Cargo.toml --locked --no-default-features --features cpui-ui
+```
+
+在 [Build SheetForge CPUI](https://github.com/Wyk521/SheetForge/actions/workflows/build-cpui.yml?query=branch%3Acodex%2Fcpui-ui) 的对应分支构建中下载 Windows x64 便携版和 SHA-256 校验值。CPUI 版在「关于 SheetForge」中提供构建入口，使用分支构建包手动更新。
+
+以下为稳定版的功能和构建说明。
+
 一个面向 Windows 的本地桌面工具，用来批量整理、合并 Excel / CSV 数据，并把同一份处理结果导出为 XLSX 或高速导入 PostgreSQL。界面使用 Vue 3 + Tauri，数据处理与数据库 COPY 使用 Rust；不依赖 Python，表格内容不会上传。
 
 ## 下载 Windows 成品

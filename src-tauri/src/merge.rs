@@ -2,6 +2,7 @@
 mod dedup;
 use dedup::Deduplicator;
 mod row;
+#[cfg(feature = "legacy-ui")]
 mod tasks;
 mod xlsx;
 
@@ -22,6 +23,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 #[allow(unused_imports)]
+#[cfg(feature = "legacy-ui")]
 pub use tasks::{
     spawn_merge, spawn_preflight, MergeFailedDto, MergeFinishedDto, MergeProgressDto,
     PreflightDoneDto,

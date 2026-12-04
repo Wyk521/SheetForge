@@ -1,6 +1,7 @@
 use crate::model::{build_output_plan, MergeOptions, SourceTable};
 use crate::scan::refresh_saved_table;
 use anyhow::{Context, Result};
+use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -125,6 +126,7 @@ fn settings_path() -> PathBuf {
 pub fn app_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
+        .or_else(|| BaseDirs::new().map(|dirs| dirs.data_dir().to_path_buf()))
         .unwrap_or_else(std::env::temp_dir)
         .join("表格合并")
 }

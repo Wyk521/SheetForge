@@ -24,12 +24,15 @@ pub(crate) use markup::read_markup_workbook;
 #[allow(unused_imports)]
 pub(crate) use markup::MarkupSheet;
 use std::{collections::HashSet, path::Path};
+#[cfg(feature = "cpui-ui")]
+pub(crate) use tasks::{reload_tables, scan_paths};
+#[cfg(feature = "legacy-ui")]
 pub use tasks::{spawn_group_reload, spawn_scan, spawn_table_reload};
+#[cfg(feature = "legacy-ui")]
 #[allow(unused_imports)]
-pub use tasks::{
-    ScanFailedDto, ScanFinishedDto, ScanProgressDto, TableReloadFailedDto, TableReloadedDto,
-    TablesReloadedDto,
-};
+pub use tasks::{ScanFailedDto, TableReloadFailedDto};
+#[allow(unused_imports)]
+pub use tasks::{ScanFinishedDto, ScanProgressDto, TableReloadedDto, TablesReloadedDto};
 #[cfg(test)]
 pub(crate) use workbook::for_each_xlsx_row;
 #[allow(unused_imports)]

@@ -1,0 +1,48 @@
+name: Build SheetForge CPUI
+
+on:
+  push:
+    branches: [codex/cpui-ui]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sheetforge-cpui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --no-default-features --features cpui-ui --all-targets -- -D warnings
+      - run: cargo test --locked --no-default-features --features cpui-ui
+      - run: cargo build --locked --release --no-default-features --features cpui-ui
+      - name: Package portable executable
+        id: package
+        shell: pwsh
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Cannot read SheetForge version" }
+          $package = "SheetForge-CPUI-$($Matches[1])-Windows-x64"
+          New-Item -ItemType Directory -Force target\portable | Out-Null
+          Copy-Item target\release\SheetForge.exe "target\portable\$package.exe"
+          $hash = (Get-FileHash "target\portable\$package.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $package.exe" | Set-Content -Encoding ascii target\portable\SHA256SUMS.txt
+          "name=$package" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: src-tauri/target/portable/*
+          if-no-files-found: error

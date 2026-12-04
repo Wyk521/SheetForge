@@ -1,5 +1,17 @@
 # Design — SheetForge
 
+## CPUI branch
+
+The `codex/cpui-ui` branch replaces the web UI with the Rust CPUI workbench. Its visual system is implemented in `src-tauri/src/native_ui/mod.rs` and does not use the CSS tokens below.
+
+- Workbench shell: a 190 px navigation rail, a white top bar, and a persistent status strip. The three pages are 数据源, 合并规则, and 预览与输出.
+- Palette: cool mist background, white raised surfaces, forest-teal primary actions, and restrained borders. Light and dark themes follow the system appearance.
+- Density: 35 px data rows, compact controls, table-first layouts, and scrolling limited to the work surface.
+- Hierarchy: one page title, metric cards for source facts, a bordered work surface, and a single primary action in the output panel.
+- Dialogs: native modal dialogs for confirmations and short forms; right-side sheets for source preview, cleaning, output order, and database profiles.
+
+The legacy web design system remains below for the stable `main` branch.
+
 This is the locked visual system for the SheetForge desktop app. It adapts the design DNA of Hallmark’s “The Cascadia Nightjar” example without copying its content or ticket layout literally.
 
 ## Genre

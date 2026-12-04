@@ -3,6 +3,7 @@ mod engine;
 #[cfg(test)]
 mod integration_tests;
 mod types;
+#[cfg(feature = "legacy-ui")]
 use crate::merge::{is_cancelled, MergeFailedDto, MergeProgressDto};
 use crate::model::{MergeOptions, SourceTable};
 use crate::pg_import::{
@@ -12,6 +13,7 @@ use crate::pg_import::{
 };
 use anyhow::{anyhow, Result};
 use std::sync::{atomic::AtomicBool, Arc};
+#[cfg(feature = "legacy-ui")]
 use tauri::{AppHandle, Emitter};
 pub use types::{DatabaseImportFinishedDto, DatabaseImportRequest, DatabaseProfilesDto};
 fn load_profiles() -> Result<(std::path::PathBuf, AppConfig)> {
@@ -103,6 +105,7 @@ fn resolve_password(profile_name: Option<&str>, explicit: Option<String>) -> Opt
         .or_else(|| profile_name.and_then(credentials::get))
 }
 
+#[cfg(feature = "legacy-ui")]
 pub fn spawn_database_import(
     tables: Vec<SourceTable>,
     options: MergeOptions,
@@ -111,7 +114,17 @@ pub fn spawn_database_import(
     cancel: Arc<AtomicBool>,
 ) {
     tauri::async_runtime::spawn(async move {
-        match import_database(tables, options, request, app.clone(), cancel).await {
+        let emit = |current, total, label| {
+            let _ = app.emit(
+                "merge-progress",
+                MergeProgressDto {
+                    current,
+                    total,
+                    label,
+                },
+            );
+        };
+        match import_database(tables, options, request, cancel, &emit).await {
             Ok(Some(result)) => {
                 let _ = app.emit("database-import-finished", result);
             }
@@ -133,12 +146,12 @@ pub fn spawn_database_import(
     });
 }
 
-async fn import_database(
+pub(crate) async fn import_database(
     tables: Vec<SourceTable>,
     options: MergeOptions,
     request: DatabaseImportRequest,
-    app: AppHandle,
     cancel: Arc<AtomicBool>,
+    emit: &(dyn Fn(u64, u64, String) + Send + Sync),
 ) -> Result<Option<DatabaseImportFinishedDto>> {
     let (_, config) = load_profiles()?;
     let profile = config
@@ -161,17 +174,7 @@ async fn import_database(
         }
     }
 
-    let emit = |current, total, label| {
-        let _ = app.emit(
-            "merge-progress",
-            MergeProgressDto {
-                current,
-                total,
-                label,
-            },
-        );
-    };
-    engine::import_database(tables, options, request, profile, password, cancel, &emit).await
+    engine::import_database(tables, options, request, profile, password, cancel, emit).await
 }
 
 #[cfg(test)]

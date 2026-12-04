@@ -115,6 +115,7 @@ fn same_table_target_collision_is_rejected_before_reading_or_writing() {
 }
 
 #[test]
+#[cfg(feature = "legacy-ui")]
 fn source_preview_command_reads_on_the_background_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let table = scan_csv(&dir, "预览.csv", "姓名,金额\n张三,100\n李四,200\n");

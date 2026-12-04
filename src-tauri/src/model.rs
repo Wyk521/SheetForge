@@ -251,6 +251,7 @@ pub fn build_output_plan(tables: &[SourceTable], options: &MergeOptions) -> Outp
     }
 }
 
+#[cfg(any(feature = "legacy-ui", test))]
 pub fn common_header_keys(tables: &[SourceTable]) -> HashSet<String> {
     let enabled: Vec<&SourceTable> = tables.iter().filter(|table| table.enabled).collect();
     if enabled.len() < 2 {
