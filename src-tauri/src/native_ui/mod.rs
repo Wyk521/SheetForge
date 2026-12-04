@@ -81,7 +81,6 @@ struct SheetForge {
     output_view: output::OutputView,
     source_preview: Option<PreviewTable>,
     source_preview_index: Option<usize>,
-    source_columns_page: usize,
     preview: Option<MergedPreview>,
     issues: Option<Vec<CheckIssue>>,
     warnings: Vec<String>,

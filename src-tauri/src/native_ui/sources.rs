@@ -503,7 +503,6 @@ impl SheetForge {
         let table = self.sources[index].clone();
         self.source_preview = None;
         self.source_preview_index = Some(index);
-        self.source_columns_page = 0;
         self.start(ui, "正在读取源表预览…", move |_| {
             jobs::source_preview(table, refresh)
         });
@@ -586,12 +585,9 @@ impl SheetForge {
                         }
                     });
                     if let Some(preview) = &self.source_preview {
-                        preview_grid(
-                            ui,
-                            &preview.headers,
-                            &preview.rows,
-                            &mut self.source_columns_page,
-                        );
+                        ui.key(index, |ui| {
+                            preview_grid(ui, &preview.headers, &preview.rows)
+                        });
                     } else if let Some(error) = &self.error {
                         ui.text(error).w_fill();
                     } else {
@@ -620,76 +616,34 @@ fn metric(ui: &mut Ui<'_>, value: usize, label: &str) {
         });
 }
 
-pub(super) fn preview_grid(
-    ui: &mut Ui<'_>,
-    headers: &[String],
-    rows: &[Vec<String>],
-    page: &mut usize,
-) {
+pub(super) fn preview_grid(ui: &mut Ui<'_>, headers: &[String], rows: &[Vec<String>]) {
     const ROW_NUMBER_WIDTH: f32 = 45.0;
     const MIN_COLUMN_WIDTH: f32 = 116.0;
     if headers.is_empty() {
         ui.text("没有可预览的字段").muted();
         return;
     }
-    let page_size =
-        (((ui.available_width() - ROW_NUMBER_WIDTH) / MIN_COLUMN_WIDTH) as usize).clamp(1, 64);
-    let pages = headers.len().div_ceil(page_size);
-    *page = (*page).min(pages - 1);
-    ui.row().w_fill().items_center().gap(6).children(|ui| {
-        ui.text(format_args!("{} 行样本", rows.len()))
-            .text_sm()
-            .muted();
-        ui.spacer();
-        if pages > 1 {
-            if ui
-                .button("上一组列")
-                .small()
-                .outline()
-                .disabled(*page == 0)
-                .clicked()
-            {
-                *page -= 1;
-            }
-            let first = *page * page_size + 1;
-            let last = (first + page_size - 1).min(headers.len());
-            ui.text(format_args!(
-                "第 {first}–{last} 列 / 共 {} 列",
-                headers.len()
-            ))
-            .text_sm()
-            .muted();
-            if ui
-                .button("下一组列")
-                .small()
-                .outline()
-                .disabled(*page + 1 == pages)
-                .clicked()
-            {
-                *page += 1;
-            }
-        } else {
-            ui.text(format_args!("{} 列", headers.len()))
-                .text_sm()
-                .muted();
-        }
-    });
-    let offset = *page * page_size;
-    let end = (offset + page_size).min(headers.len());
+    ui.text(format_args!("{} 行样本 · {} 列", rows.len(), headers.len()))
+        .text_sm()
+        .muted();
+    let grid_width =
+        (ROW_NUMBER_WIDTH + headers.len() as f32 * MIN_COLUMN_WIDTH).max(ui.available_width());
     let columns: Vec<_> = std::iter::once(TableColumn::new("#").w(ROW_NUMBER_WIDTH))
         .chain(
-            headers[offset..end]
+            headers
                 .iter()
                 .map(|header| TableColumn::new(header).w_fill()),
         )
         .collect();
-    ui.key(offset, |ui| {
-        ui.table(&columns, rows.len()).h_fill().show(|row, index| {
-            row.text(index + 1).mono().muted();
-            for column in offset..end {
-                let value = rows[index].get(column).map_or("", String::as_str);
-                row.text(value).selectable().tooltip(value);
-            }
+    ui.scroll().flex_row().fill().children(|ui| {
+        ui.column().w(grid_width).h_fill().pb(10).children(|ui| {
+            ui.table(&columns, rows.len()).h_fill().show(|row, index| {
+                row.text(index + 1).mono().muted();
+                for column in 0..headers.len() {
+                    let value = rows[index].get(column).map_or("", String::as_str);
+                    row.text(value).selectable().tooltip(value);
+                }
+            });
         });
     });
 }
@@ -697,6 +651,86 @@ pub(super) fn preview_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_scrollbar_drags_to_the_last_column() {
+        use cpui::{accesskit::Role, App, Context, Offscreen, Theme};
+        use std::time::{Duration, Instant};
+
+        struct Preview {
+            headers: Vec<String>,
+            rows: Vec<Vec<String>>,
+        }
+
+        impl App for Preview {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.open_dialog("preview");
+                ui.sheet("preview")
+                    .side(Side::Right)
+                    .size(450)
+                    .children(|ui| {
+                        preview_grid(ui, &self.headers, &self.rows);
+                    });
+            }
+        }
+
+        let headers: Vec<_> = (1..=13).map(|column| format!("Column {column}")).collect();
+        let mut app = Preview {
+            rows: vec![headers.clone()],
+            headers,
+        };
+        let mut target = Offscreen::new(520.0, 280.0, 1.0).unwrap();
+        let mut context = Context::new(Theme::light());
+        let mut now = Instant::now();
+        let mut frame = |context: &mut Context| {
+            now += Duration::from_millis(50);
+            context.input.time = Some(now);
+            context.frame(&mut target, &mut app);
+        };
+        for _ in 0..8 {
+            frame(&mut context);
+        }
+        let bounds = |context: &Context, label: &str| {
+            context
+                .accessibility()
+                .nodes
+                .into_iter()
+                .find(|(_, node)| node.value() == Some(label) || node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing bounds for {label}"))
+        };
+        let table = context
+            .accessibility()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == Role::Table)
+            .and_then(|(_, node)| node.bounds())
+            .unwrap();
+        let before = bounds(&context, "Column 13");
+        assert!(before.x0 > 520.0);
+
+        let drag_y = (table.y1 + 4.0) as f32;
+        context.input.pointer = Some(((table.x0 + 40.0) as f32, drag_y));
+        for _ in 0..8 {
+            frame(&mut context);
+        }
+        context.input.pressed = true;
+        context.input.down = true;
+        frame(&mut context);
+        context.input.pointer = Some((503.0, drag_y));
+        frame(&mut context);
+        context.input.released = true;
+        context.input.down = false;
+        frame(&mut context);
+
+        let after = bounds(&context, "Column 13");
+        assert!(after.x0 >= table.x0 && after.x1 <= 520.0, "{after:?}");
+
+        context.input.pointer = Some(((table.x0 + 40.0) as f32, (table.y0 + 20.0) as f32));
+        context.input.scroll_x = -2_000.0;
+        frame(&mut context);
+        assert_eq!(bounds(&context, "Column 13"), before);
+    }
 
     #[test]
     fn bulk_selection_targets_matches_even_when_a_workbook_is_collapsed() {

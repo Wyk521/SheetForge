@@ -43,7 +43,6 @@ pub(super) struct OutputView {
     pub show_checks: bool,
     pub pending_report: Option<String>,
     preview_group: usize,
-    preview_columns_page: usize,
     selected_issue: Option<usize>,
     profiles: BTreeMap<String, ConnectionProfile>,
     profiles_path: String,
@@ -70,7 +69,6 @@ impl Default for OutputView {
             show_checks: false,
             pending_report: None,
             preview_group: 0,
-            preview_columns_page: 0,
             selected_issue: None,
             profiles: BTreeMap::new(),
             profiles_path: String::new(),
@@ -99,7 +97,6 @@ impl OutputView {
     pub fn reset_preview(&mut self) {
         self.show_checks = false;
         self.preview_group = 0;
-        self.preview_columns_page = 0;
     }
 
     pub fn profiles_updated(
@@ -262,21 +259,11 @@ impl SheetForge {
                             )
                         })
                         .collect();
-                    if ui
-                        .select(&mut self.output_view.preview_group, &groups)
-                        .w_fill()
-                        .changed()
-                    {
-                        self.output_view.preview_columns_page = 0;
-                    }
+                    ui.select(&mut self.output_view.preview_group, &groups)
+                        .w_fill();
                     if let Some(group) = preview.groups.get(self.output_view.preview_group) {
                         ui.key(group.source_index, |ui| {
-                            preview_grid(
-                                ui,
-                                &preview.headers,
-                                &group.rows,
-                                &mut self.output_view.preview_columns_page,
-                            );
+                            preview_grid(ui, &preview.headers, &group.rows);
                         });
                     }
                 } else {
