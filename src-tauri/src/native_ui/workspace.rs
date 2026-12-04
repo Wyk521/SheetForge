@@ -1,4 +1,6 @@
-use crate::model::{header_key, MergeOptions, SourceTable, TransformOp};
+use crate::model::{
+    build_output_plan, header_key, ColumnMapping, MergeOptions, SourceTable, TransformOp,
+};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -45,10 +47,23 @@ pub(super) fn group_fields(tables: &[SourceTable], headers: &[String]) -> Vec<Fi
     groups
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Change<'a> {
     Rename(&'a str),
     Enabled(bool),
     Transform(TransformOp),
+    Reset,
+}
+
+impl<'a> Change<'a> {
+    fn values(self, mapping: &'a ColumnMapping) -> (&'a str, bool, TransformOp) {
+        match self {
+            Self::Rename(target) => (target.trim(), mapping.enabled, mapping.transform),
+            Self::Enabled(enabled) => (&mapping.target_name, enabled, mapping.transform),
+            Self::Transform(transform) => (&mapping.target_name, mapping.enabled, transform),
+            Self::Reset => (&mapping.source_name, true, TransformOp::None),
+        }
+    }
 }
 
 pub(super) fn apply_fields(
@@ -74,17 +89,14 @@ pub(super) fn apply_fields(
         let mut counts = HashMap::<_, (usize, bool)>::new();
         for (index, mapping) in table.mappings.iter().enumerate() {
             let editing = fields.contains(&index);
-            let enabled = match change {
-                Change::Enabled(enabled) if editing => enabled,
-                _ => mapping.enabled,
+            let (target, enabled, _) = if editing {
+                change.values(mapping)
+            } else {
+                (&*mapping.target_name, mapping.enabled, mapping.transform)
             };
             if !enabled {
                 continue;
             }
-            let target = match change {
-                Change::Rename(target) if editing => target,
-                _ => &mapping.target_name,
-            };
             let key = header_key(target);
             if key.is_empty() {
                 continue;
@@ -98,63 +110,67 @@ pub(super) fn apply_fields(
             }
         }
     }
-    let mut renamed = HashSet::new();
+    let mut renamed: HashMap<String, Vec<String>> = HashMap::new();
     for &(table, field) in members {
         let mapping = &mut tables[table].mappings[field];
-        match change {
-            Change::Rename(target) => {
-                let old_key = header_key(&mapping.target_name);
-                if old_key != header_key(target) {
-                    renamed.insert(old_key);
+        let (target, enabled, transform) = change.values(mapping);
+        if matches!(change, Change::Rename(_) | Change::Reset) {
+            let old_key = header_key(&mapping.target_name);
+            let new_key = header_key(target);
+            if old_key != new_key {
+                let targets = renamed.entry(old_key).or_default();
+                if !targets.iter().any(|name| header_key(name) == new_key) {
+                    targets.push(target.to_owned());
                 }
-                mapping.target_name = target.trim().to_owned();
             }
-            Change::Enabled(enabled) => mapping.enabled = enabled,
-            Change::Transform(transform) => mapping.transform = transform,
+            mapping.target_name = target.to_owned();
         }
+        mapping.enabled = enabled;
+        mapping.transform = transform;
     }
-    if let Change::Rename(target) = change {
-        if !renamed.is_empty() && !options.output_order.is_empty() {
-            update_output_order(tables, options, &renamed, target.trim());
+    if !renamed.is_empty() {
+        let active: HashSet<_> = build_output_plan(tables, options)
+            .headers
+            .iter()
+            .map(|name| header_key(name))
+            .collect();
+        let filter_key = header_key(&options.filter_column);
+        if !active.contains(&filter_key) {
+            if let Some([target]) = renamed.get(&filter_key).map(Vec::as_slice) {
+                if active.contains(&header_key(target)) {
+                    options.filter_column = target.clone();
+                }
+            }
         }
+        update_output_order(options, &renamed, &active);
     }
     Ok(())
 }
 
 fn update_output_order(
-    tables: &[SourceTable],
     options: &mut MergeOptions,
-    renamed: &HashSet<String>,
-    target: &str,
+    renamed: &HashMap<String, Vec<String>>,
+    active: &HashSet<String>,
 ) {
-    let active: HashSet<_> = tables
-        .iter()
-        .filter(|table| table.enabled)
-        .flat_map(|table| &table.mappings)
-        .filter(|mapping| mapping.enabled)
-        .map(|mapping| header_key(&mapping.target_name))
-        .collect();
-    let target_key = header_key(target);
-    let mut inserted = options
+    let original: HashSet<_> = options
         .output_order
         .iter()
-        .any(|header| header_key(header) == target_key);
+        .map(|header| header_key(header))
+        .collect();
+    let mut inserted = HashSet::new();
     let mut order = Vec::new();
     for header in std::mem::take(&mut options.output_order) {
         let key = header_key(&header);
-        let replaced = renamed.contains(&key);
-        if !replaced || active.contains(&key) || key == target_key {
+        let targets = renamed.get(&key);
+        if (targets.is_none() || active.contains(&key)) && inserted.insert(key) {
             order.push(header);
         }
-        if replaced && !inserted {
-            order.push(target.to_owned());
-            inserted = true;
+        for target in targets.into_iter().flatten() {
+            let target_key = header_key(target);
+            if !original.contains(&target_key) && inserted.insert(target_key) {
+                order.push(target.clone());
+            }
         }
-    }
-    if renamed.contains(&header_key(&options.filter_column))
-        && !active.contains(&header_key(&options.filter_column))
-    {
-        options.filter_column = target.to_owned();
     }
     options.output_order = order;
 }

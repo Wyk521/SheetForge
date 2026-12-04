@@ -73,7 +73,17 @@ fn native_output_job_writes_the_mapped_rows() {
         let tables = tables.clone();
         let options = options.clone();
         let output = output.clone();
-        move |worker| jobs::write_output(tables, options, Destination::Excel(output), worker)
+        move |worker| {
+            jobs::write_output(
+                tables,
+                options,
+                Destination::Excel {
+                    path: output,
+                    overwrite: false,
+                },
+                worker,
+            )
+        }
     });
     let result = wait(job);
     match result.unwrap() {
@@ -92,6 +102,84 @@ fn native_output_job_writes_the_mapped_rows() {
     assert_eq!(
         rows,
         [vec!["姓名", "金额"], vec!["甲", "100"], vec!["乙", "200"]]
+    );
+}
+
+#[test]
+fn excel_output_does_not_overwrite_a_file_created_after_preflight() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = table(directory.path(), "data.csv", "客户,金额\n甲,100\n");
+    let output = directory.path().join("结果.xlsx");
+    assert!(!output.exists());
+    fs::write(&output, b"another export").unwrap();
+
+    let run = |overwrite| {
+        let path = output.clone();
+        let source = source.clone();
+        let job = Job::start(Waker::new(|| {}), move |worker| {
+            jobs::write_output(
+                vec![source],
+                MergeOptions::default(),
+                Destination::Excel { path, overwrite },
+                worker,
+            )
+        });
+        wait(job)
+    };
+    let error = run(false).err().expect("the file may not be overwritten");
+    assert!(error.to_string().contains("输出文件已出现"));
+    assert_eq!(fs::read(&output).unwrap(), b"another export");
+    assert!(matches!(
+        run(true).unwrap(),
+        Completed::Output(Output::Excel(_, _))
+    ));
+    assert!(open_workbook_auto(&output).is_ok());
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn filters_follow_a_renamed_column_without_a_custom_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut tables = vec![
+        table(directory.path(), "a.csv", "金额\n100\n"),
+        table(directory.path(), "b.csv", "金额\n200\n"),
+    ];
+    let mut options = MergeOptions {
+        filter_column: "金额".into(),
+        filter_text: "100".into(),
+        ..MergeOptions::default()
+    };
+    workspace::apply_fields(&mut tables, &mut options, &[(0, 0)], Change::Rename("实收")).unwrap();
+    assert_eq!(options.filter_column, "金额");
+    workspace::apply_fields(&mut tables, &mut options, &[(1, 0)], Change::Rename("实收")).unwrap();
+    assert_eq!(options.filter_column, "实收");
+    assert!(options.output_order.is_empty());
+    let preview = crate::inspect::preview_merged(&tables, &options, 5).unwrap();
+    assert_eq!(preview.groups[0].rows, [["100"]]);
+    assert!(preview.groups[1].rows.is_empty());
+}
+
+#[test]
+fn restoring_a_field_validates_conflicts_and_restores_all_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut tables = vec![table(directory.path(), "a.csv", "客户,金额\n甲,100\n")];
+    let mut options = MergeOptions::default();
+    tables[0].mappings[0].target_name = "姓名".into();
+    tables[0].mappings[0].enabled = false;
+    tables[0].mappings[0].transform = crate::model::TransformOp::Uppercase;
+    tables[0].mappings[1].target_name = "客户".into();
+
+    assert!(workspace::apply_fields(&mut tables, &mut options, &[(0, 0)], Change::Reset).is_err());
+    assert_eq!(tables[0].mappings[0].target_name, "姓名");
+    assert!(!tables[0].mappings[0].enabled);
+
+    tables[0].mappings[1].target_name = "金额".into();
+    workspace::apply_fields(&mut tables, &mut options, &[(0, 0)], Change::Reset).unwrap();
+    assert_eq!(tables[0].mappings[0].target_name, "客户");
+    assert!(tables[0].mappings[0].enabled);
+    assert_eq!(
+        tables[0].mappings[0].transform,
+        crate::model::TransformOp::None
     );
 }
 

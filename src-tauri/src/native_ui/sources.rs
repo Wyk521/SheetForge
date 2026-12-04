@@ -10,11 +10,18 @@ struct SourceGroup {
     path: PathBuf,
     name: String,
     members: Vec<usize>,
+    matching: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
 enum SourceRow {
     Group(usize),
+    Table(usize),
+}
+
+#[derive(Clone)]
+enum Removal {
+    Group(PathBuf),
     Table(usize),
 }
 
@@ -28,6 +35,7 @@ pub(super) struct SourceView {
     header_start: usize,
     header_count: usize,
     apply_to_group: bool,
+    removal: Option<Removal>,
 }
 
 impl SourceView {
@@ -46,6 +54,7 @@ impl SourceView {
                     .into_owned(),
                 path,
                 members,
+                matching: Vec::new(),
             })
             .collect();
         self.filter(sources);
@@ -54,9 +63,9 @@ impl SourceView {
     fn filter(&mut self, sources: &[SourceTable]) {
         let query = self.query.trim().to_lowercase();
         self.rows.clear();
-        for (index, group) in self.groups.iter().enumerate() {
+        for (index, group) in self.groups.iter_mut().enumerate() {
             let file_match = group.name.to_lowercase().contains(&query);
-            let members: Vec<_> = group
+            group.matching = group
                 .members
                 .iter()
                 .copied()
@@ -64,12 +73,25 @@ impl SourceView {
                     file_match || sources[member].sheet_name.to_lowercase().contains(&query)
                 })
                 .collect();
-            if !members.is_empty() {
+            if !group.matching.is_empty() {
                 self.rows.push(SourceRow::Group(index));
                 if !query.is_empty() || !self.collapsed.contains(&group.path) {
-                    self.rows.extend(members.into_iter().map(SourceRow::Table));
+                    self.rows
+                        .extend(group.matching.iter().copied().map(SourceRow::Table));
                 }
             }
+        }
+    }
+
+    fn matching(&self) -> impl Iterator<Item = usize> + '_ {
+        self.groups
+            .iter()
+            .flat_map(|group| group.matching.iter().copied())
+    }
+
+    fn set_matching_enabled(&self, sources: &mut [SourceTable], enabled: bool) {
+        for index in self.matching() {
+            sources[index].enabled = enabled;
         }
     }
 }
@@ -135,28 +157,40 @@ impl SheetForge {
                             self.source_view.filter(&self.sources);
                         }
                         ui.spacer();
+                        let filtered = !self.source_view.query.trim().is_empty();
+                        let (mut matching, mut enabled) = (0, 0);
+                        for index in self.source_view.matching() {
+                            matching += 1;
+                            enabled += usize::from(self.sources[index].enabled);
+                        }
                         if ui
-                            .button("全选")
+                            .button(if filtered {
+                                "选中匹配项"
+                            } else {
+                                "全选"
+                            })
                             .small()
                             .ghost()
-                            .disabled(busy || selected == self.sources.len())
+                            .disabled(busy || enabled == matching)
                             .clicked()
                         {
-                            self.sources
-                                .iter_mut()
-                                .for_each(|table| table.enabled = true);
+                            self.source_view
+                                .set_matching_enabled(&mut self.sources, true);
                             self.refresh_plan();
                         }
                         if ui
-                            .button("取消全选")
+                            .button(if filtered {
+                                "取消匹配项"
+                            } else {
+                                "取消全选"
+                            })
                             .small()
                             .ghost()
-                            .disabled(busy || selected == 0)
+                            .disabled(busy || enabled == 0)
                             .clicked()
                         {
-                            self.sources
-                                .iter_mut()
-                                .for_each(|table| table.enabled = false);
+                            self.source_view
+                                .set_matching_enabled(&mut self.sources, false);
                             self.refresh_plan();
                         }
                         if ui.button("清空").small().outline().disabled(busy).clicked() {
@@ -176,7 +210,7 @@ impl SheetForge {
                         ui.text("预计行数").muted().text_sm().w(90);
                         ui.text("字段").muted().text_sm().w(50);
                         ui.text("表头").muted().text_sm().w(80);
-                        ui.text("操作").muted().text_sm().w(121);
+                        ui.text("操作").muted().text_sm().w(170);
                     });
                 self.source_list(ui, busy);
             });
@@ -262,6 +296,7 @@ impl SheetForge {
         let mut collapse = None;
         let mut header = None;
         let mut preview = None;
+        let mut removal = None;
         if self.source_view.rows.is_empty() {
             ui.text("没有匹配的文件或工作表").muted();
         }
@@ -274,7 +309,7 @@ impl SheetForge {
                     let collapsed = self.source_view.collapsed.contains(&group.path)
                         && self.source_view.query.trim().is_empty();
                     let count = group
-                        .members
+                        .matching
                         .iter()
                         .filter(|&&member| self.sources[member].enabled)
                         .count();
@@ -306,16 +341,17 @@ impl SheetForge {
                             {
                                 collapse = Some(group_index);
                             }
-                            let mut all = count == group.members.len();
+                            let mut all = count == group.matching.len();
                             let partial = count > 0 && !all;
                             if ui
                                 .checkbox(&mut all, "")
+                                .aria_label(format_args!("选择 {} 中的匹配工作表", group.name))
                                 .indeterminate(partial)
-                                .tooltip("选择此文件中的所有工作表")
+                                .tooltip("选择此文件中匹配的工作表")
                                 .disabled(busy)
                                 .changed()
                             {
-                                for &member in &group.members {
+                                for &member in &group.matching {
                                     self.sources[member].enabled = all;
                                 }
                                 changed = true;
@@ -325,9 +361,18 @@ impl SheetForge {
                                 .w_fill()
                                 .truncate()
                                 .tooltip(group.path.display());
-                            ui.text(format_args!("{count} / {} 表", group.members.len()))
+                            ui.text(format_args!("{count} / {} 表", group.matching.len()))
                                 .text_sm()
                                 .muted();
+                            if ui
+                                .button("移除整簿")
+                                .small()
+                                .ghost()
+                                .disabled(busy)
+                                .clicked()
+                            {
+                                removal = Some(Removal::Group(group.path.clone()));
+                            }
                         });
                 }
                 SourceRow::Table(table_index) => {
@@ -345,8 +390,10 @@ impl SheetForge {
                         .items_center()
                         .bg(background)
                         .children(|ui| {
+                            let source_name = table.display_name();
                             changed |= ui
                                 .checkbox(&mut table.enabled, "")
+                                .aria_label(format_args!("合并 {source_name}"))
                                 .tooltip("纳入合并")
                                 .disabled(busy)
                                 .changed();
@@ -363,12 +410,15 @@ impl SheetForge {
                                     "表头从第 {} 行开始，占 {} 行",
                                     table.header_row, table.header_rows
                                 ));
-                            ui.row().w(121).gap(4).children(|ui| {
+                            ui.row().w(170).gap(4).children(|ui| {
                                 if ui.button("表头").small().ghost().disabled(busy).clicked() {
                                     header = Some(table_index);
                                 }
                                 if ui.button("预览").small().outline().disabled(busy).clicked() {
                                     preview = Some(table_index);
+                                }
+                                if ui.button("移除").small().ghost().disabled(busy).clicked() {
+                                    removal = Some(Removal::Table(table_index));
                                 }
                             });
                         });
@@ -395,6 +445,55 @@ impl SheetForge {
         if let Some(index) = preview {
             self.show_source_preview(ui, index, false);
         }
+        if let Some(removal) = removal {
+            self.source_view.removal = Some(removal);
+            ui.open_dialog("remove-source");
+        }
+    }
+
+    fn remove_source_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(removal) = self.source_view.removal.clone() else {
+            return;
+        };
+        let subject = match &removal {
+            Removal::Group(path) => path.display().to_string(),
+            Removal::Table(index) => self.sources[*index].display_name(),
+        };
+        if ui
+            .dialog("remove-source")
+            .title("从工作区移除数据源？")
+            .children(|ui| {
+                ui.text(subject).w_fill().selectable();
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("取消").outline().clicked() {
+                        ui.close_dialog("remove-source");
+                    }
+                    ui.button("移除").danger().clicked()
+                })
+            })
+            == Some(true)
+        {
+            let old_count = self.sources.len();
+            match removal {
+                Removal::Group(path) => {
+                    self.source_view.collapsed.remove(&path);
+                    self.sources.retain(|source| source.path != path);
+                }
+                Removal::Table(index) => {
+                    self.sources.remove(index);
+                }
+            }
+            self.source_preview = None;
+            self.source_preview_index = None;
+            self.mapping_view.clear_selection();
+            self.source_view.rebuild(&self.sources);
+            self.refresh_plan();
+            self.status = format!("已移除 {} 张表", old_count - self.sources.len());
+            ui.close_dialog("remove-source");
+        }
+        if !ui.is_dialog_open("remove-source") {
+            self.source_view.removal = None;
+        }
     }
 
     pub(super) fn show_source_preview(&mut self, ui: &mut Ui<'_>, index: usize, refresh: bool) {
@@ -412,6 +511,7 @@ impl SheetForge {
     }
 
     pub(super) fn source_dialogs(&mut self, ui: &mut Ui<'_>) {
+        self.remove_source_dialog(ui);
         let view = &mut self.source_view;
         if let Some(table) = self.sources.get(view.header_index) {
             if ui.dialog("header").title("设置表头").children(|ui| {
@@ -481,6 +581,9 @@ impl SheetForge {
                             .outline()
                             .disabled(self.job.is_some())
                             .clicked();
+                        if ui.button("关闭").ghost().clicked() {
+                            ui.close_dialog("source-preview");
+                        }
                     });
                     if let Some(preview) = &self.source_preview {
                         preview_grid(
@@ -523,15 +626,18 @@ pub(super) fn preview_grid(
     rows: &[Vec<String>],
     page: &mut usize,
 ) {
-    const PAGE_SIZE: usize = 6;
+    const ROW_NUMBER_WIDTH: f32 = 45.0;
+    const MIN_COLUMN_WIDTH: f32 = 116.0;
     if headers.is_empty() {
         ui.text("没有可预览的字段").muted();
         return;
     }
-    let pages = headers.len().div_ceil(PAGE_SIZE);
+    let page_size =
+        (((ui.available_width() - ROW_NUMBER_WIDTH) / MIN_COLUMN_WIDTH) as usize).clamp(1, 64);
+    let pages = headers.len().div_ceil(page_size);
     *page = (*page).min(pages - 1);
     ui.row().w_fill().items_center().gap(6).children(|ui| {
-        ui.text(format_args!("{} 行样本 · {} 列", rows.len(), headers.len()))
+        ui.text(format_args!("{} 行样本", rows.len()))
             .text_sm()
             .muted();
         ui.spacer();
@@ -545,9 +651,14 @@ pub(super) fn preview_grid(
             {
                 *page -= 1;
             }
-            ui.text(format_args!("{} / {pages}", *page + 1))
-                .text_sm()
-                .muted();
+            let first = *page * page_size + 1;
+            let last = (first + page_size - 1).min(headers.len());
+            ui.text(format_args!(
+                "第 {first}–{last} 列 / 共 {} 列",
+                headers.len()
+            ))
+            .text_sm()
+            .muted();
             if ui
                 .button("下一组列")
                 .small()
@@ -557,23 +668,59 @@ pub(super) fn preview_grid(
             {
                 *page += 1;
             }
+        } else {
+            ui.text(format_args!("{} 列", headers.len()))
+                .text_sm()
+                .muted();
         }
     });
-    let offset = *page * PAGE_SIZE;
-    let columns: Vec<_> = std::iter::once(TableColumn::new("#").w(40))
+    let offset = *page * page_size;
+    let end = (offset + page_size).min(headers.len());
+    let columns: Vec<_> = std::iter::once(TableColumn::new("#").w(ROW_NUMBER_WIDTH))
         .chain(
-            headers
+            headers[offset..end]
                 .iter()
-                .skip(offset)
-                .take(PAGE_SIZE)
                 .map(|header| TableColumn::new(header).w_fill()),
         )
         .collect();
-    ui.table(&columns, rows.len()).h_fill().show(|row, index| {
-        row.text(index + 1).mono().muted();
-        for column in offset..(offset + PAGE_SIZE).min(headers.len()) {
-            let value = rows[index].get(column).map_or("", String::as_str);
-            row.text(value).selectable().tooltip(value);
-        }
+    ui.key(offset, |ui| {
+        ui.table(&columns, rows.len()).h_fill().show(|row, index| {
+            row.text(index + 1).mono().muted();
+            for column in offset..end {
+                let value = rows[index].get(column).map_or("", String::as_str);
+                row.text(value).selectable().tooltip(value);
+            }
+        });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_selection_targets_matches_even_when_a_workbook_is_collapsed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("book.csv");
+        std::fs::write(&path, "金额\n100\n").unwrap();
+        let mut first = scan::scan_file(&path).unwrap().0.remove(0);
+        first.sheet_name = "一月".into();
+        let mut second = first.clone();
+        second.sheet_name = "二月".into();
+        let mut sources = [first, second];
+        let mut view = SourceView::default();
+        view.collapsed.insert(path);
+        view.rebuild(&sources);
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.matching().count(), 2);
+
+        view.query = "二月".into();
+        view.filter(&sources);
+        assert_eq!(view.groups[0].matching, [1]);
+        view.set_matching_enabled(&mut sources, false);
+        assert!(sources[0].enabled);
+        assert!(!sources[1].enabled);
+        view.set_matching_enabled(&mut sources, true);
+        assert!(sources[1].enabled);
+    }
 }

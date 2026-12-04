@@ -1,16 +1,17 @@
 use super::{
-    workspace::{self, Change, FieldGroup},
+    workspace::{self, Change, Field, FieldGroup},
     Page, SheetForge,
 };
 use crate::model::{header_key, MergeMode, SourceTable, TransformOp};
 use cpui::{IconName, Side, TableColumn, Ui};
 use std::collections::BTreeSet;
 
-const TRANSFORMS: [(TransformOp, &str); 4] = [
-    (TransformOp::None, "保持原值"),
-    (TransformOp::Trim, "去首尾空格"),
-    (TransformOp::Uppercase, "转大写"),
-    (TransformOp::Lowercase, "转小写"),
+const TRANSFORMS: [(Option<TransformOp>, &str); 5] = [
+    (None, "多种清洗规则"),
+    (Some(TransformOp::None), "保持原值"),
+    (Some(TransformOp::Trim), "去首尾空格"),
+    (Some(TransformOp::Uppercase), "转大写"),
+    (Some(TransformOp::Lowercase), "转小写"),
 ];
 
 #[derive(Default)]
@@ -24,21 +25,26 @@ pub(super) struct MappingView {
     selected: Option<usize>,
     checked_members: BTreeSet<usize>,
     target: String,
-    transform: TransformOp,
+    transform_draft: Option<TransformOp>,
     order_selected: Option<usize>,
 }
 
 impl MappingView {
     pub fn rebuild(&mut self, tables: &[SourceTable], headers: &[String], mode: MergeMode) {
+        let selected = self.first_selected_field();
         self.groups = if mode == MergeMode::Manual {
             workspace::group_fields(tables, headers)
         } else {
             Vec::new()
         };
-        self.filter(tables);
+        self.filter_to(tables, selected);
     }
 
     fn filter(&mut self, tables: &[SourceTable]) {
+        self.filter_to(tables, self.first_selected_field());
+    }
+
+    fn filter_to(&mut self, tables: &[SourceTable], selected: Option<Field>) {
         let query = self.query.trim().to_lowercase();
         let source_query = self.source_query.trim().to_lowercase();
         self.visible = self
@@ -63,16 +69,48 @@ impl MappingView {
             })
             .map(|(index, _)| index)
             .collect();
-        self.select(None);
+        self.select_field(selected);
     }
 
     fn select(&mut self, row: Option<usize>) {
         self.selected = row;
         self.checked_members.clear();
         self.scope = None;
+        self.transform_draft = None;
         self.target = self
             .group_index()
             .map_or_else(String::new, |index| self.groups[index].target.clone());
+    }
+
+    fn first_selected_field(&self) -> Option<Field> {
+        self.group_index()
+            .and_then(|index| self.groups[index].members.first().copied())
+    }
+
+    fn select_field(&mut self, field: Option<Field>) {
+        let position = field.and_then(|field| {
+            self.visible
+                .iter()
+                .position(|index| self.groups[*index].members.contains(&field))
+        });
+        self.select(position);
+    }
+
+    fn restore_scope(&mut self, fields: &[Field]) {
+        if let Some(index) = self.group_index() {
+            let chosen: BTreeSet<_> = fields.iter().copied().collect();
+            self.checked_members = self.groups[index]
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(|(position, field)| chosen.contains(field).then_some(position))
+                .collect();
+            self.scope = self.checked_members.first().copied();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.select(None);
     }
 
     fn group_index(&self) -> Option<usize> {
@@ -153,9 +191,6 @@ impl SheetForge {
                 .changed();
             if changed {
                 self.mapping_view.filter(&self.sources);
-                if let Some(index) = self.mapping_view.visible.first() {
-                    self.mapping_view.target = self.mapping_view.groups[*index].target.clone();
-                }
             }
             if ui
                 .button("输出列顺序")
@@ -236,8 +271,21 @@ impl SheetForge {
             })
             .collect();
         let mut rename = false;
-        let mut transform = false;
+        let selected_fields = || {
+            matching.iter().filter_map(|&(position, field)| {
+                (view.checked_members.is_empty() || view.checked_members.contains(&position))
+                    .then_some(field)
+            })
+        };
+        let mut current_transforms =
+            selected_fields().map(|(table, field)| self.sources[table].mappings[field].transform);
+        let current_transform = current_transforms
+            .next()
+            .filter(|first| current_transforms.all(|transform| transform == *first));
+        let mut chosen_transform = view.transform_draft.or(current_transform);
+        let mut transform = None;
         let mut enabled = None;
+        let mut reset = false;
         let mut preview = None;
         ui.column()
             .w(320)
@@ -265,6 +313,7 @@ impl SheetForge {
                 ui.row().w_fill().gap(6).children(|ui| {
                     let edit = ui
                         .text_input(&mut view.target)
+                        .aria_label("目标字段名")
                         .placeholder("目标字段名")
                         .w_fill()
                         .disabled(busy)
@@ -282,15 +331,29 @@ impl SheetForge {
                         || (edit.focused() && ui.key_pressed_on(&edit, cpui::Key::Enter) && !busy);
                 });
                 ui.row().w_fill().gap(6).children(|ui| {
-                    ui.select(&mut view.transform, &TRANSFORMS)
+                    let choices = if current_transform.is_none() {
+                        &TRANSFORMS[..]
+                    } else {
+                        &TRANSFORMS[1..]
+                    };
+                    if ui
+                        .select(&mut chosen_transform, choices)
+                        .aria_label("清洗规则")
                         .w_fill()
-                        .disabled(busy);
-                    transform = ui
+                        .disabled(busy)
+                        .changed()
+                    {
+                        view.transform_draft = chosen_transform;
+                    }
+                    if ui
                         .button("应用清洗")
                         .outline()
                         .small()
-                        .disabled(busy)
-                        .clicked();
+                        .disabled(busy || chosen_transform.is_none())
+                        .clicked()
+                    {
+                        transform = chosen_transform;
+                    }
                 });
                 ui.row().w_fill().gap(6).children(|ui| {
                     if ui
@@ -311,19 +374,24 @@ impl SheetForge {
                     {
                         enabled = Some(false);
                     }
-                    ui.spacer();
-                    if let Some(member) = view.scope {
-                        if ui
-                            .button("预览源表")
-                            .ghost()
-                            .small()
-                            .disabled(busy)
-                            .clicked()
-                        {
-                            preview = Some(group.members[member].0);
-                        }
-                    }
+                    reset = ui
+                        .button("恢复默认")
+                        .ghost()
+                        .small()
+                        .disabled(busy)
+                        .clicked();
                 });
+                if let Some(member) = view.scope {
+                    if ui
+                        .button("预览源表")
+                        .ghost()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        preview = Some(group.members[member].0);
+                    }
+                }
                 ui.separator();
                 ui.list(matching.len())
                     .fill()
@@ -336,7 +404,9 @@ impl SheetForge {
                             let mut checked = view.checked_members.contains(&member);
                             if ui
                                 .checkbox(&mut checked, "")
+                                .aria_label(format_args!("编辑来源 {}", table.display_name()))
                                 .tooltip("将此来源纳入编辑范围")
+                                .disabled(busy)
                                 .changed()
                             {
                                 if checked {
@@ -345,6 +415,7 @@ impl SheetForge {
                                     view.checked_members.remove(&member);
                                 }
                                 view.scope = Some(member);
+                                view.transform_draft = None;
                             }
                             let name = table.display_name();
                             ui.text(&name)
@@ -365,12 +436,15 @@ impl SheetForge {
         let target = view.target.clone();
         let change = if rename {
             Some(Change::Rename(&target))
-        } else if transform {
-            Some(Change::Transform(view.transform))
+        } else if let Some(transform) = transform {
+            Some(Change::Transform(transform))
+        } else if reset {
+            Some(Change::Reset)
         } else {
             enabled.map(Change::Enabled)
         };
         if let Some(change) = change {
+            let scoped = !view.checked_members.is_empty();
             let fields: Vec<_> = matching
                 .into_iter()
                 .filter_map(|(position, field)| {
@@ -383,6 +457,10 @@ impl SheetForge {
                     self.error = None;
                     self.status = format!("已更新 {} 个来源字段", fields.len());
                     self.refresh_plan();
+                    self.mapping_view.select_field(fields.first().copied());
+                    if scoped {
+                        self.mapping_view.restore_scope(&fields);
+                    }
                 }
                 Err(error) => self.report_error(error.to_string()),
             }
@@ -435,11 +513,13 @@ impl SheetForge {
                     }
                     changed |= ui
                         .select(&mut self.options.filter_column, &columns)
+                        .aria_label("筛选字段")
                         .w_fill()
                         .changed();
                     changed |= ui
                         .text_input(&mut self.options.filter_text)
                         .placeholder("输入要匹配的文本")
+                        .aria_label("筛选文本")
                         .w_fill()
                         .changed();
                     changed |= ui

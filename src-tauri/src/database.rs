@@ -146,6 +146,7 @@ pub fn spawn_database_import(
     });
 }
 
+#[cfg(feature = "legacy-ui")]
 pub(crate) async fn import_database(
     tables: Vec<SourceTable>,
     options: MergeOptions,
@@ -159,6 +160,17 @@ pub(crate) async fn import_database(
         .get(request.profile_name.trim())
         .cloned()
         .ok_or_else(|| anyhow!("连接配置不存在：{}", request.profile_name))?;
+    import_database_with_profile(tables, options, request, profile, cancel, emit).await
+}
+
+pub(crate) async fn import_database_with_profile(
+    tables: Vec<SourceTable>,
+    options: MergeOptions,
+    request: DatabaseImportRequest,
+    profile: ConnectionProfile,
+    cancel: Arc<AtomicBool>,
+    emit: &(dyn Fn(u64, u64, String) + Send + Sync),
+) -> Result<Option<DatabaseImportFinishedDto>> {
     validate_profile(&profile)?;
 
     let password = resolve_password(Some(&request.profile_name), request.password.clone());

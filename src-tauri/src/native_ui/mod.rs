@@ -55,7 +55,7 @@ fn window_options() -> Options {
     };
     let mut options = Options::new("SheetForge · 表格合并")
         .size(1240, 800)
-        .min_size(1000, 650)
+        .min_size(920, 620)
         .locale(Locale::zh_cn());
     options.themes = (light, dark);
     options.icon = Bitmap::from_png(include_bytes!("../../icons/32x32.png")).ok();
@@ -187,14 +187,7 @@ impl SheetForge {
                 self.output_view.show_checks = true;
                 self.output_view.select_first_issue();
                 if let Some(destination) = destination.filter(|_| !blocked) {
-                    if matches!(&destination, Destination::Postgres(request)
-                        if matches!(request.if_exists.as_str(), "truncate" | "replace"))
-                    {
-                        self.confirmation = Some(destination);
-                        ui.open_dialog("confirm-database");
-                    } else {
-                        self.export(ui, destination);
-                    }
+                    self.proceed_after_check(ui, destination);
                 }
             }
             Ok(Completed::Output(output)) => {
@@ -231,8 +224,17 @@ impl SheetForge {
                 self.status = "方案已保存".into();
                 self.settings = config::load_settings();
             }
-            Ok(Completed::Profiles(profiles, selected, status)) => {
-                self.output_view.profiles_updated(profiles, selected);
+            Ok(Completed::SavedReport(path)) => {
+                self.status = format!("检查报告已导出：{}", path.display());
+            }
+            Ok(Completed::Profiles {
+                profiles,
+                selected,
+                status,
+                session_password,
+            }) => {
+                self.output_view
+                    .profiles_updated(profiles, selected, session_password);
                 self.status = status;
             }
             Ok(Completed::Status(status)) => self.status = status,
@@ -305,7 +307,7 @@ impl SheetForge {
         self.start(ui, "正在准备输出…", move |worker| {
             jobs::write_output(tables, options, destination, worker)
         });
-        self.exporting = true;
+        self.exporting = self.job.is_some();
     }
 
     fn file_results(&mut self, ui: &mut Ui<'_>) {
@@ -332,6 +334,15 @@ impl SheetForge {
         if let Some([path]) = ui.file_dialog_result("xlsx-output") {
             self.accept_output_path(path.clone());
         }
+        if let Some(paths) = ui.file_dialog_result("save-report") {
+            if let (Some(report), [path]) = (self.output_view.pending_report.take(), paths) {
+                let path = path.clone();
+                self.start(ui, "正在保存检查报告…", move |_| {
+                    jobs::save_report(path, &report)
+                });
+            }
+            return;
+        }
         if !ui.dropped_files().is_empty() && !self.has_modal(ui) {
             self.scan(ui, ui.dropped_files().to_vec());
         }
@@ -340,6 +351,7 @@ impl SheetForge {
     fn has_modal(&self, ui: &Ui<'_>) -> bool {
         [
             "source-preview",
+            "remove-source",
             "header",
             "profiles",
             "confirm-database",
@@ -572,8 +584,7 @@ impl SheetForge {
         }) == Some(true)
         {
             self.replace_workspace(Vec::new(), MergeOptions::default());
-            self.output_view.path = None;
-            self.output_view.postgres = false;
+            self.output_view = output::OutputView::default();
             self.status = "工作区已清空".into();
             ui.close_dialog("clear");
         }

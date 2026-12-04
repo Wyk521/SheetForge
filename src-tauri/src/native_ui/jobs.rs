@@ -4,9 +4,10 @@ use crate::{
     inspect::{self, CheckIssue, MergedPreview, PreviewTable},
     merge,
     model::{MergeOptions, SourceTable},
+    pg_import::config::ConnectionProfile,
     scan::{self, TablesReloadedDto},
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cpui::Waker;
 use std::{
     path::{Path, PathBuf},
@@ -90,13 +91,19 @@ impl Worker {
 }
 
 pub(super) enum Destination {
-    Excel(PathBuf),
-    Postgres(DatabaseImportRequest),
+    Excel {
+        path: PathBuf,
+        overwrite: bool,
+    },
+    Postgres {
+        request: Box<DatabaseImportRequest>,
+        profile: ConnectionProfile,
+    },
 }
 
 impl Destination {
     pub fn is_postgres(&self) -> bool {
-        matches!(self, Self::Postgres(_))
+        matches!(self, Self::Postgres { .. })
     }
 }
 
@@ -115,7 +122,13 @@ pub(super) enum Completed {
     Output(Output),
     OpenScheme(MergeScheme),
     SavedScheme,
-    Profiles(DatabaseProfilesDto, String, String),
+    SavedReport(PathBuf),
+    Profiles {
+        profiles: DatabaseProfilesDto,
+        selected: String,
+        status: String,
+        session_password: Option<String>,
+    },
     Status(String),
 }
 
@@ -196,6 +209,15 @@ pub(super) fn open_scheme(path: &Path) -> Result<Completed> {
     Ok(Completed::OpenScheme(scheme))
 }
 
+pub(super) fn save_report(mut path: PathBuf, report: &str) -> Result<Completed> {
+    if path.extension().is_none() {
+        path.set_extension("txt");
+    }
+    std::fs::write(&path, report)
+        .with_context(|| format!("无法保存检查报告 {}", path.display()))?;
+    Ok(Completed::SavedReport(path))
+}
+
 fn remember_scheme(path: &Path) {
     let mut settings = config::load_settings();
     config::remember(&mut settings.recent_schemes, path.display().to_string());
@@ -210,21 +232,22 @@ pub(super) fn write_output(
 ) -> Result<Completed> {
     let emit = |done, total, label| worker.progress(done, total, label);
     let result = match destination {
-        Destination::Excel(output) => {
-            config::append_log(&format!("开始合并 → {}", output.display()));
-            merge::merge_tables(&tables, &options, &output, &emit, &worker.cancel)
-                .map(|result| result.map(|summary| Output::Excel(output, summary)))
+        Destination::Excel { path, overwrite } => {
+            config::append_log(&format!("开始合并 → {}", path.display()));
+            write_excel(&tables, &options, &path, overwrite, &emit, &worker.cancel)
+                .map(|result| result.map(|summary| Output::Excel(path, summary)))
         }
-        Destination::Postgres(request) => {
+        Destination::Postgres { request, profile } => {
             config::append_log(&format!(
                 "开始导入 PostgreSQL → {}.{}",
                 request.schema, request.table
             ));
             runtime()?
-                .block_on(database::import_database(
+                .block_on(database::import_database_with_profile(
                     tables,
                     options,
-                    request,
+                    *request,
+                    profile,
                     worker.cancel.clone(),
                     &emit,
                 ))
@@ -236,6 +259,48 @@ pub(super) fn write_output(
         Err(error) if merge::is_cancelled(&error) => Ok(Completed::Output(Output::Cancelled)),
         Err(error) => Err(error),
     }
+}
+
+fn write_excel(
+    tables: &[SourceTable],
+    options: &MergeOptions,
+    path: &Path,
+    overwrite: bool,
+    emit: &dyn Fn(u64, u64, String),
+    cancel: &AtomicBool,
+) -> Result<Option<merge::MergeSummary>> {
+    let directory = path
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = tempfile::Builder::new()
+        .prefix(".sheetforge-")
+        .tempfile_in(directory)
+        .with_context(|| format!("无法在 {} 中创建临时文件", directory.display()))?
+        .into_temp_path();
+    let summary = merge::merge_tables(tables, options, &temporary, emit, cancel)
+        .with_context(|| format!("无法导出至 {}", path.display()))?;
+    if summary.is_none() || cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if overwrite {
+        temporary
+            .persist(path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("无法替换 {}，请确认文件未被占用", path.display()))?;
+    } else {
+        temporary.persist_noclobber(path).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow!(
+                    "输出文件已出现，请重新导出并确认是否覆盖：{}",
+                    path.display()
+                )
+            } else {
+                error.error.into()
+            }
+        })?;
+    }
+    Ok(summary)
 }
 
 pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {

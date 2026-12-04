@@ -41,6 +41,7 @@ pub(super) struct OutputView {
     pub postgres: bool,
     pub path: Option<PathBuf>,
     pub show_checks: bool,
+    pub pending_report: Option<String>,
     preview_group: usize,
     preview_columns_page: usize,
     selected_issue: Option<usize>,
@@ -67,6 +68,7 @@ impl Default for OutputView {
             postgres: false,
             path: None,
             show_checks: false,
+            pending_report: None,
             preview_group: 0,
             preview_columns_page: 0,
             selected_issue: None,
@@ -100,12 +102,23 @@ impl OutputView {
         self.preview_columns_page = 0;
     }
 
-    pub fn profiles_updated(&mut self, profiles: DatabaseProfilesDto, selected: String) {
+    pub fn profiles_updated(
+        &mut self,
+        profiles: DatabaseProfilesDto,
+        selected: String,
+        session_password: Option<String>,
+    ) {
+        self.database_password = session_password.unwrap_or_else(|| {
+            if !selected.is_empty() && selected == self.profile_name {
+                std::mem::take(&mut self.database_password)
+            } else {
+                String::new()
+            }
+        });
         self.profiles = profiles.profiles;
         self.profiles_path = profiles.config_path;
         self.profiles_loaded = true;
         self.profile_name = selected;
-        self.database_password.clear();
         self.remember_password = false;
         self.select_profile_editor(self.profile_name.clone());
     }
@@ -123,29 +136,35 @@ impl OutputView {
 
     fn request(&self) -> Result<Destination> {
         if self.postgres {
-            if !self.profiles.contains_key(&self.profile_name) {
+            let Some(profile) = self.profiles.get(&self.profile_name) else {
                 bail!("请先选择 PostgreSQL 连接");
-            }
+            };
             if self.schema.trim().is_empty() || self.table.trim().is_empty() {
                 bail!("请填写 schema 和目标表名");
             }
-            Ok(Destination::Postgres(DatabaseImportRequest {
-                profile_name: self.profile_name.clone(),
-                password: optional_password(&self.database_password),
-                remember_password: self.remember_password,
-                schema: self.schema.trim().to_owned(),
-                table: self.table.trim().to_owned(),
-                if_exists: self.strategy.to_owned(),
-                copy_format: self.format.to_owned(),
-                table_persistence: self.persistence.to_owned(),
-                empty_as_null: self.empty_as_null,
-                fast_mode: self.fast_mode,
-            }))
+            Ok(Destination::Postgres {
+                request: Box::new(DatabaseImportRequest {
+                    profile_name: self.profile_name.clone(),
+                    password: optional_password(&self.database_password),
+                    remember_password: self.remember_password,
+                    schema: self.schema.trim().to_owned(),
+                    table: self.table.trim().to_owned(),
+                    if_exists: self.strategy.to_owned(),
+                    copy_format: self.format.to_owned(),
+                    table_persistence: self.persistence.to_owned(),
+                    empty_as_null: self.empty_as_null,
+                    fast_mode: self.fast_mode,
+                }),
+                profile: profile.clone(),
+            })
         } else {
             let Some(path) = &self.path else {
                 bail!("请选择 Excel 输出位置")
             };
-            Ok(Destination::Excel(path.clone()))
+            Ok(Destination::Excel {
+                path: path.clone(),
+                overwrite: false,
+            })
         }
     }
 }
@@ -251,12 +270,14 @@ impl SheetForge {
                         self.output_view.preview_columns_page = 0;
                     }
                     if let Some(group) = preview.groups.get(self.output_view.preview_group) {
-                        preview_grid(
-                            ui,
-                            &preview.headers,
-                            &group.rows,
-                            &mut self.output_view.preview_columns_page,
-                        );
+                        ui.key(group.source_index, |ui| {
+                            preview_grid(
+                                ui,
+                                &preview.headers,
+                                &group.rows,
+                                &mut self.output_view.preview_columns_page,
+                            );
+                        });
                     }
                 } else {
                     ui.column().fill().center().gap(8).children(|ui| {
@@ -272,11 +293,51 @@ impl SheetForge {
     }
 
     fn show_issues(&mut self, ui: &mut Ui<'_>) {
-        let Some(issues) = &self.issues else {
+        let checked = self.issues.is_some();
+        if !checked && self.warnings.is_empty() {
             ui.text("运行合并前检查，查看字段差异与输出限制。").muted();
             return;
-        };
-        if issues.is_empty() {
+        }
+        let checks = self.issues.as_deref().unwrap_or_default();
+        let total = checks.len() + self.warnings.len();
+        ui.row().w_fill().justify_end().children(|ui| {
+            if ui
+                .button("导出报告")
+                .outline()
+                .small()
+                .disabled(self.job.is_some())
+                .clicked()
+            {
+                let mut entries = checks
+                    .iter()
+                    .map(|issue| {
+                        format!(
+                            "[{}] {}\n{}",
+                            issue_level(issue.level),
+                            issue.title,
+                            issue.detail
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                entries.extend(
+                    self.warnings
+                        .iter()
+                        .map(|warning| format!("[警告] 读取提示\n{warning}")),
+                );
+                if entries.is_empty() {
+                    entries.push("检查通过".into());
+                }
+                self.output_view.pending_report = Some(entries.join("\n\n"));
+                ui.show_file_dialog(
+                    "save-report",
+                    FileDialog::save_file()
+                        .title("导出检查报告")
+                        .file_name("合并检查报告.txt")
+                        .filter("文本报告", &["txt"]),
+                );
+            }
+        });
+        if total == 0 {
             ui.heading("检查通过");
             return;
         }
@@ -284,25 +345,28 @@ impl SheetForge {
             TableColumn::new("级别").w(68),
             TableColumn::new("检查项").w_fill(),
         ];
-        ui.table(&columns, issues.len())
+        ui.table(&columns, total)
             .h_fill()
             .selected(&mut self.output_view.selected_issue)
             .show(|row, index| {
-                let issue = &issues[index];
-                row.text(match issue.level {
-                    IssueLevel::Error => "阻断",
-                    IssueLevel::Warning => "警告",
-                    IssueLevel::Info => "提示",
-                });
-                row.text(&issue.title).tooltip(&issue.detail);
+                if let Some(issue) = checks.get(index) {
+                    row.text(issue_level(issue.level));
+                    row.text(&issue.title).tooltip(&issue.detail);
+                } else {
+                    row.text("警告");
+                    row.text("读取提示")
+                        .tooltip(&self.warnings[index - checks.len()]);
+                }
             });
-        if let Some(issue) = self
-            .output_view
-            .selected_issue
-            .and_then(|index| issues.get(index))
-        {
+        let detail = self.output_view.selected_issue.and_then(|index| {
+            checks
+                .get(index)
+                .map(|issue| &issue.detail)
+                .or_else(|| self.warnings.get(index.saturating_sub(checks.len())))
+        });
+        if let Some(detail) = detail {
             ui.scroll().w_fill().max_h(130).children(|ui| {
-                ui.text(&issue.detail).w_fill().selectable();
+                ui.text(detail).w_fill().selectable();
             });
         }
     }
@@ -385,6 +449,7 @@ impl SheetForge {
         let choices = profile_choices(&view.profiles, "选择连接");
         if ui
             .select(&mut view.profile_name, &choices)
+            .aria_label("PostgreSQL 连接")
             .w_fill()
             .changed()
         {
@@ -399,29 +464,38 @@ impl SheetForge {
             .clicked()
         {
             view.select_profile_editor(view.profile_name.clone());
+            self.status.clear();
+            self.error = None;
             ui.open_dialog("profiles");
         }
         ui.text_input(&mut view.database_password)
             .placeholder("密码（留空使用系统凭据）")
+            .aria_label("导入密码")
             .password()
             .w_fill();
         ui.checkbox(&mut view.remember_password, "记住本次密码");
         ui.text_input(&mut view.schema)
             .placeholder("Schema")
+            .aria_label("目标 Schema")
             .w_fill();
         ui.text_input(&mut view.table)
             .placeholder("目标表名")
+            .aria_label("目标表名")
             .w_fill();
-        ui.select(&mut view.strategy, &STRATEGIES).w_fill();
+        ui.select(&mut view.strategy, &STRATEGIES)
+            .aria_label("目标表已存在时")
+            .w_fill();
         ui.select(
             &mut view.format,
             &[("binary", "二进制 COPY"), ("text", "文本 COPY")],
         )
+        .aria_label("COPY 格式")
         .w_fill();
         ui.select(
             &mut view.persistence,
             &[("logged", "持久表"), ("unlogged", "UNLOGGED 表")],
         )
+        .aria_label("表持久性")
         .w_fill();
         ui.checkbox(&mut view.empty_as_null, "空值写入 NULL");
         ui.checkbox(&mut view.fast_mode, "快速模式")
@@ -435,7 +509,7 @@ impl SheetForge {
                     .profiles
                     .first_key_value()
                     .map_or_else(String::new, |(name, _)| name.clone());
-                self.output_view.profiles_updated(profiles, selected);
+                self.output_view.profiles_updated(profiles, selected, None);
             }
             Err(error) => {
                 self.output_view.profiles_loaded = true;
@@ -481,18 +555,40 @@ impl SheetForge {
 
     fn start_output(&mut self, ui: &mut Ui<'_>) {
         match self.output_view.request() {
-            Ok(Destination::Excel(path)) => {
+            Ok(Destination::Excel { path, overwrite }) => {
                 if let Err(error) = self.validate_excel_output(&path) {
                     self.report_error(error.to_string());
-                } else if path.exists() {
-                    self.output_view.overwrite_path = Some(path);
-                    ui.open_dialog("replace-xlsx");
                 } else {
-                    self.check(ui, Some(Destination::Excel(path)));
+                    self.check(ui, Some(Destination::Excel { path, overwrite }));
                 }
             }
             Ok(destination) => self.check(ui, Some(destination)),
             Err(error) => self.report_error(error.to_string()),
+        }
+    }
+
+    pub(super) fn proceed_after_check(&mut self, ui: &mut Ui<'_>, destination: Destination) {
+        match &destination {
+            Destination::Excel { path, .. } => {
+                match self.validate_excel_output(path).and_then(|()| {
+                    path.try_exists()
+                        .map_err(|error| anyhow::anyhow!("无法检查 {}：{error}", path.display()))
+                }) {
+                    Ok(true) => {
+                        self.output_view.overwrite_path = Some(path.clone());
+                        ui.open_dialog("replace-xlsx");
+                    }
+                    Ok(false) => self.export(ui, destination),
+                    Err(error) => self.report_error(error.to_string()),
+                }
+            }
+            Destination::Postgres { request, .. }
+                if matches!(request.if_exists.as_str(), "truncate" | "replace") =>
+            {
+                self.confirmation = Some(destination);
+                ui.open_dialog("confirm-database");
+            }
+            Destination::Postgres { .. } => self.export(ui, destination),
         }
     }
 
@@ -513,26 +609,33 @@ impl SheetForge {
             if confirmed == Some(true) {
                 let path = path.clone();
                 ui.close_dialog("replace-xlsx");
-                self.check(ui, Some(Destination::Excel(path)));
+                match self.validate_excel_output(&path) {
+                    Ok(()) => self.export(
+                        ui,
+                        Destination::Excel {
+                            path,
+                            overwrite: true,
+                        },
+                    ),
+                    Err(error) => self.report_error(error.to_string()),
+                }
             }
             if !ui.is_dialog_open("replace-xlsx") {
                 self.output_view.overwrite_path = None;
             }
         }
-        if let Some(Destination::Postgres(request)) = &self.confirmation {
+        if let Some(Destination::Postgres { request, profile }) = &self.confirmation {
             let (title, action) = if request.if_exists == "truncate" {
                 ("清空数据库表？", "清空并导入")
             } else {
                 ("重建数据库表？", "重建并导入")
             };
             let confirmed = ui.dialog("confirm-database").title(title).children(|ui| {
-                if let Some(profile) = self.output_view.profiles.get(&request.profile_name) {
-                    ui.text(format_args!(
-                        "{}:{}/{}",
-                        profile.host, profile.port, profile.database
-                    ))
-                    .w_fill();
-                }
+                ui.text(format_args!(
+                    "{} · {}:{}/{}",
+                    profile.user, profile.host, profile.port, profile.database
+                ))
+                .w_fill();
                 ui.text(format_args!(
                     "{}.{} 中的原数据将被移除。",
                     request.schema, request.table
@@ -563,6 +666,8 @@ impl SheetForge {
         let mut test = false;
         let mut save = false;
         let mut delete = false;
+        let mut switched = false;
+        let mut close = false;
         ui.sheet("profiles")
             .side(Side::Right)
             .size(450)
@@ -574,28 +679,46 @@ impl SheetForge {
                         let mut selected = view.editor.selected.clone();
                         if ui.select(&mut selected, &choices).w_fill().changed() {
                             view.select_profile_editor(selected);
+                            switched = true;
                         }
                         let editor = &mut view.editor;
                         ui.text("连接名称").text_sm().muted();
-                        if ui.text_input(&mut editor.name).w_fill().changed() {
+                        if ui
+                            .text_input(&mut editor.name)
+                            .aria_label("连接名称")
+                            .w_fill()
+                            .changed()
+                        {
                             editor.overwrite_confirm = false;
                         }
                         ui.text("主机 / 端口").text_sm().muted();
                         ui.row().w_fill().gap(8).children(|ui| {
-                            ui.text_input(&mut editor.profile.host).w_fill();
+                            ui.text_input(&mut editor.profile.host)
+                                .aria_label("主机")
+                                .w_fill();
                             ui.number_input(&mut editor.profile.port, 1..=u16::MAX)
+                                .aria_label("端口")
                                 .w(110);
                         });
                         ui.text("数据库").text_sm().muted();
-                        ui.text_input(&mut editor.profile.database).w_fill();
+                        ui.text_input(&mut editor.profile.database)
+                            .aria_label("数据库")
+                            .w_fill();
                         ui.text("用户名").text_sm().muted();
-                        ui.text_input(&mut editor.profile.user).w_fill();
+                        ui.text_input(&mut editor.profile.user)
+                            .aria_label("用户名")
+                            .w_fill();
                         ui.text("SSL 模式").text_sm().muted();
                         let mut ssl = SSL
                             .iter()
                             .find(|(mode, _)| *mode == editor.profile.sslmode)
                             .map_or("prefer", |(mode, _)| *mode);
-                        if ui.select(&mut ssl, &SSL).w_fill().changed() {
+                        if ui
+                            .select(&mut ssl, &SSL)
+                            .aria_label("SSL 模式")
+                            .w_fill()
+                            .changed()
+                        {
                             editor.profile.sslmode = ssl.into();
                         }
                         ui.text_input(&mut editor.password)
@@ -652,7 +775,25 @@ impl SheetForge {
                             .tooltip(&view.profiles_path);
                     });
                 });
+                if let Some(error) = &self.error {
+                    let danger = ui.theme().danger;
+                    ui.scroll().w_fill().max_h(105).children(|ui| {
+                        ui.text(error).w_fill().selectable().text_color(danger);
+                    });
+                } else if !self.status.is_empty() {
+                    ui.text(&self.status).w_fill().muted();
+                }
+                ui.row().w_fill().justify_end().children(|ui| {
+                    close = ui.button("完成").outline().clicked();
+                });
             });
+        if switched {
+            self.status.clear();
+            self.error = None;
+        }
+        if close {
+            ui.close_dialog("profiles");
+        }
         if test {
             let name = (!view.editor.selected.is_empty()).then(|| view.editor.selected.clone());
             let profile = view.editor.profile.clone();
@@ -671,22 +812,25 @@ impl SheetForge {
             let password = optional_password(&view.editor.password);
             let remember = view.editor.remember;
             self.start(ui, "正在保存连接…", move |_| {
-                let status = database::save_profile(name.clone(), profile, password, remember)?;
-                Ok(Completed::Profiles(
-                    database::get_profiles()?,
-                    name,
-                    status.unwrap_or_else(|| "连接已保存".into()),
-                ))
+                let status =
+                    database::save_profile(name.clone(), profile, password.clone(), remember)?;
+                Ok(Completed::Profiles {
+                    profiles: database::get_profiles()?,
+                    selected: name,
+                    status: status.unwrap_or_else(|| "连接已保存".into()),
+                    session_password: password,
+                })
             });
         } else if delete {
             let name = view.editor.selected.clone();
             self.start(ui, "正在删除连接…", move |_| {
                 database::delete_profile(name)?;
-                Ok(Completed::Profiles(
-                    database::get_profiles()?,
-                    String::new(),
-                    "连接已删除".into(),
-                ))
+                Ok(Completed::Profiles {
+                    profiles: database::get_profiles()?,
+                    selected: String::new(),
+                    status: "连接已删除".into(),
+                    session_password: None,
+                })
             });
         } else if !busy && !ui.is_dialog_open("profiles") {
             view.editor.password.clear();
@@ -712,5 +856,46 @@ fn tab(active: bool) -> cpui::ButtonVariant {
         cpui::ButtonVariant::Secondary
     } else {
         cpui::ButtonVariant::Ghost
+    }
+}
+
+fn issue_level(level: IssueLevel) -> &'static str {
+    match level {
+        IssueLevel::Error => "阻断",
+        IssueLevel::Warning => "警告",
+        IssueLevel::Info => "提示",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_request_keeps_the_displayed_target_and_session_password() {
+        let selected = "test".to_owned();
+        let mut view = OutputView {
+            postgres: true,
+            table: "target".into(),
+            strategy: "replace",
+            ..OutputView::default()
+        };
+        let profile = ConnectionProfile {
+            host: "old-db.example".into(),
+            ..ConnectionProfile::default()
+        };
+        let profiles = DatabaseProfilesDto {
+            profiles: BTreeMap::from([(selected.clone(), profile)]),
+            config_path: String::new(),
+        };
+        view.profiles_updated(profiles, selected.clone(), Some("sample".into()));
+        let Destination::Postgres { request, profile } = view.request().unwrap() else {
+            panic!("expected a PostgreSQL request");
+        };
+        view.profiles.get_mut(&selected).unwrap().host = "new-db.example".into();
+        assert_eq!(profile.host, "old-db.example");
+        assert_eq!(request.if_exists, "replace");
+        assert_eq!(request.password.as_deref(), Some("sample"));
+        assert!(!request.remember_password);
     }
 }
