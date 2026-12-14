@@ -1,6 +1,6 @@
 //! PostgreSQL adapter for the shared processed row stream; no application state or credentials.
+mod producer;
 use super::types::{DatabaseImportFinishedDto, DatabaseImportRequest};
-use crate::merge::stream_merged_cells;
 use crate::model::{build_output_plan, MergeOptions, SourceTable};
 use crate::pg_import::{
     config::ConnectionProfile,
@@ -9,12 +9,6 @@ use crate::pg_import::{
         table::{current_persistence, prepare_table, IfExists, TablePersistence, TargetTable},
     },
     schema::identifier::{map_identifiers, quote_identifier},
-    transform::{
-        copy_binary_encoder::{
-            encode_binary_cells_row, encode_binary_header, encode_binary_trailer,
-        },
-        copy_encoder::encode_copy_cells_row_into,
-    },
 };
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -26,7 +20,6 @@ use std::{
     },
     time::Instant,
 };
-const COPY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const POSTGRES_MAX_COLUMNS: usize = 1_600;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,69 +153,21 @@ pub(super) async fn import_database(
         .map(|table| table.estimated_rows)
         .sum::<u64>();
 
-    // 按批次而不是按行跨线程传递。之前每一行都要经过一次 channel，导致
-    // 6 百万行数据产生数百万次同步和 Vec 所有权转移；现在生产线程直接
-    // 编码成 8 MiB COPY 批次，数据库线程只负责发送网络数据。
     let (batch_sender, mut batch_receiver) = tokio::sync::mpsc::channel(4);
     let producer_cancel = cancel.clone();
-    let producer = tokio::task::spawn_blocking(move || -> Result<CopyProducerResult> {
-        let mut buffer = Vec::with_capacity(COPY_BATCH_BYTES + 64 * 1024);
-        if copy_format == CopyFormat::Binary {
-            encode_binary_header(&mut buffer);
-        }
-        let mut bytes = buffer.len() as u64;
-        let mut rows = 0_u64;
-        let mut batches = 0_u64;
-        let mut send_batch = |buffer: &mut Vec<u8>, rows: u64| -> Result<()> {
-            if buffer.is_empty() {
-                return Ok(());
-            }
-            let batch = std::mem::replace(buffer, Vec::with_capacity(COPY_BATCH_BYTES + 64 * 1024));
-            batch_sender
-                .blocking_send(CopyBatch {
-                    payload: Bytes::from(batch),
-                    rows,
-                })
-                .map_err(|_| anyhow!("数据库写入端已停止"))?;
-            batches += 1;
-            Ok(())
+    let producer = tokio::task::spawn_blocking(move || {
+        let encoder = producer::Encoder {
+            options: &options,
+            plan: &plan,
+            format: copy_format,
+            empty_as_null: request.empty_as_null,
+            cancel: &producer_cancel,
         };
-
-        let merged =
-            stream_merged_cells(&tables, &options, &|_, _, _| {}, &producer_cancel, |row| {
-                let before = buffer.len();
-                match copy_format {
-                    CopyFormat::Binary => {
-                        encode_binary_cells_row(row, request.empty_as_null, &mut buffer)
-                            .map_err(|error| anyhow!(error.to_string()))?
-                    }
-                    CopyFormat::Text => {
-                        encode_copy_cells_row_into(row, request.empty_as_null, &mut buffer)
-                    }
-                }
-                bytes += (buffer.len() - before) as u64;
-                rows += 1;
-                if buffer.len() >= COPY_BATCH_BYTES {
-                    send_batch(&mut buffer, rows)?;
-                }
-                Ok(())
-            })?;
-
-        let merged_rows = merged.map(|(_, rows)| rows);
-        if merged_rows.is_some() {
-            if copy_format == CopyFormat::Binary {
-                encode_binary_trailer(&mut buffer);
-            }
-            send_batch(&mut buffer, rows)?;
-        }
-        Ok(CopyProducerResult {
-            merged_rows,
-            bytes,
-            batches,
-        })
+        encoder.produce(&tables, batch_sender)
     });
 
     let mut rows = 0_u64;
+    let mut last_progress = None::<Instant>;
     while let Some(batch) = batch_receiver.recv().await {
         if cancel.load(Ordering::Relaxed) {
             drop(batch_receiver);
@@ -230,9 +175,14 @@ pub(super) async fn import_database(
             return Ok(None);
         }
         rows = batch.rows;
-        sink.as_mut().send(batch.payload).await?;
+        if let Err(error) = sink.as_mut().send(batch.payload).await {
+            drop(batch_receiver);
+            let _ = producer.await;
+            return Err(error.into());
+        }
 
-        if rows > 0 {
+        if rows > 0 && last_progress.is_none_or(|at| at.elapsed().as_millis() >= 100) {
+            last_progress = Some(Instant::now());
             emit(rows, estimated_rows, "正在导入 PostgreSQL".to_owned());
         }
     }

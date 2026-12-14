@@ -28,7 +28,7 @@ pub use tasks::{
     spawn_merge, spawn_preflight, MergeFailedDto, MergeFinishedDto, MergeProgressDto,
     PreflightDoneDto,
 };
-use xlsx::{finish_sink, XlsxSink};
+use xlsx::{finish_sink, RowQueue, XlsxSink};
 #[allow(unused_imports)]
 pub use xlsx::{XLSX_MAX_DATA_ROWS, XLSX_MAX_ROWS};
 
@@ -82,11 +82,35 @@ pub(crate) fn merge_tables(
     let mut sink = XlsxSink::new(plan.clone())?;
     #[cfg(test)]
     sink.set_fast_compression(options.fast_xlsx);
-    let rows = merge_into_sink(&enabled, options, &plan, &mut sink, emit, cancel)?;
-    match rows {
-        Some(rows) => finish_sink(sink, output, rows, cancel),
-        None => Ok(None),
-    }
+    // Keep the reader and XML writer busy concurrently. Only save once the
+    // entire input and all queued rows have succeeded.
+    std::thread::scope(|scope| {
+        let (mut queue, batches) = RowQueue::new();
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+            for batch in batches {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(MergeCancelled.into());
+                }
+                for row in batch {
+                    sink.write_row(row)?;
+                }
+            }
+            Ok(sink)
+        })?;
+        let result =
+            merge_into_sink(&enabled, options, &plan, &mut queue, emit, cancel).and_then(|rows| {
+                if rows.is_some() {
+                    queue.flush()?;
+                }
+                Ok(rows)
+            });
+        drop(queue);
+        let sink = writer.join().map_err(|_| anyhow!("Excel 写入线程异常"))??;
+        match result? {
+            Some(rows) => finish_sink(sink, output, rows, cancel),
+            None => Ok(None),
+        }
+    })
 }
 
 /// 将 SheetForge 已应用表头修改、交集和清洗后的最终行流交给调用方。
@@ -117,7 +141,7 @@ where
     })
 }
 
-/// 将最终合并行直接交给调用方，避免数据库导入先把每个单元格复制成 String。
+#[cfg(test)]
 pub(crate) fn stream_merged_cells<F>(
     tables: &[SourceTable],
     options: &MergeOptions,
@@ -139,9 +163,21 @@ where
     if plan.headers.is_empty() {
         return Err(anyhow!("合并后没有可导入的列，请检查合并方式或字段映射"));
     }
-    let mut sink = CellCallbackSink { write_row };
-    let rows = merge_into_sink(&enabled, options, &plan, &mut sink, emit, cancel)?;
+    let rows = stream_planned_cells(&enabled, options, &plan, emit, cancel, write_row)?;
     Ok(rows.map(|rows| (plan, rows)))
+}
+
+/// A subset must use the global plan, especially for intersections and reordered columns.
+pub(crate) fn stream_planned_cells(
+    tables: &[&SourceTable],
+    options: &MergeOptions,
+    plan: &OutputPlan,
+    emit: &dyn Fn(u64, u64, String),
+    cancel: &AtomicBool,
+    write_row: impl FnMut(&[CellValue]) -> Result<()>,
+) -> Result<Option<u64>> {
+    let mut sink = CellCallbackSink { write_row };
+    merge_into_sink(tables, options, plan, &mut sink, emit, cancel)
 }
 
 fn merge_into_sink<S: RowSink>(
@@ -432,7 +468,7 @@ fn consume_append_row<S: RowSink>(
     if options.deduplicate && !dedup.insert(&output_row)? {
         return Ok(());
     }
-    sink.write_row(&output_row)?;
+    sink.write_row(output_row)?;
     *current += 1;
     if current.is_multiple_of(1_000)
         && last_progress.elapsed() >= std::time::Duration::from_millis(100)
@@ -451,7 +487,7 @@ fn send_progress(current: u64, total: u64, label: String, emit: &dyn Fn(u64, u64
 }
 
 trait RowSink {
-    fn write_row(&mut self, values: &[CellValue]) -> Result<()>;
+    fn write_row(&mut self, values: Vec<CellValue>) -> Result<()>;
 }
 
 struct CellCallbackSink<F> {
@@ -462,8 +498,8 @@ impl<F> RowSink for CellCallbackSink<F>
 where
     F: FnMut(&[CellValue]) -> Result<()>,
 {
-    fn write_row(&mut self, values: &[CellValue]) -> Result<()> {
-        (self.write_row)(values)?;
+    fn write_row(&mut self, values: Vec<CellValue>) -> Result<()> {
+        (self.write_row)(&values)?;
         Ok(())
     }
 }
@@ -492,7 +528,7 @@ mod tests {
         };
         let mut sink = XlsxSink::new_with_limit(plan, 2).unwrap();
         for value in ["甲", "乙", "丙"] {
-            sink.write_row(&[CellValue::Text(value.to_owned())])
+            sink.write_row(vec![CellValue::Text(value.to_owned())])
                 .unwrap();
         }
         assert_eq!(sink.sheet_count(), 2);
@@ -608,7 +644,7 @@ mod tests {
             source_sheet_column: None,
         };
         let mut sink = XlsxSink::new_with_limit(plan, 10).unwrap();
-        sink.write_row(&[date]).unwrap();
+        sink.write_row(vec![date]).unwrap();
         let output = std::env::temp_dir().join(format!("datetime-{}.xlsx", std::process::id()));
         sink.save(&output).unwrap();
         let mut workbook = open_workbook_auto(&output).unwrap();
@@ -628,7 +664,7 @@ mod tests {
         };
         let mut sink = XlsxSink::new_with_limit(plan, 10).unwrap();
         let huge = 9_007_199_254_740_993_i64; // 2^53 + 1，f64 无法精确表示
-        sink.write_row(&[CellValue::Integer(huge)]).unwrap();
+        sink.write_row(vec![CellValue::Integer(huge)]).unwrap();
         let output = std::env::temp_dir().join(format!("big-int-{}.xlsx", std::process::id()));
         sink.save(&output).unwrap();
         let mut workbook = open_workbook_auto(&output).unwrap();
