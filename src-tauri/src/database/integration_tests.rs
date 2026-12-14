@@ -693,3 +693,83 @@ fn postgres_integration_cancel_while_server_finishes_copy_rolls_back() {
         db.cleanup().await;
     });
 }
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL 17 service"]
+fn postgres_integration_workbook_order_dedup_and_late_failure() {
+    run(async {
+        let db = Database::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut tables = Vec::new();
+        for id in ["c", "b", "a", "d", "e"] {
+            let path = dir.path().join(format!("{id}.xlsx"));
+            let mut wb = Workbook::new();
+            let sheet = wb.add_worksheet();
+            sheet.write_row(0, 0, ["id", "note"]).unwrap();
+            sheet.write_row(1, 0, [id, "中文\n\\N"]).unwrap();
+            sheet.write_row(2, 0, ["same", "duplicate"]).unwrap();
+            wb.save(&path).unwrap();
+            tables.extend(scan_file(&path).unwrap().0);
+        }
+        db.client.batch_execute(&format!(
+            "CREATE TABLE {}.ordered (seq BIGINT GENERATED ALWAYS AS IDENTITY, id TEXT, note TEXT)", db.schema
+        )).await.unwrap();
+        for format in ["binary", "text"] {
+            for deduplicate in [false, true] {
+                let options = MergeOptions {
+                    deduplicate,
+                    ..Default::default()
+                };
+                let out = db
+                    .import(
+                        tables.clone(),
+                        options,
+                        db.request("ordered", format, "truncate"),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let ids: Vec<String> = db
+                    .client
+                    .query(
+                        &format!("SELECT id FROM {}.ordered ORDER BY seq", db.schema),
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                assert_eq!(out.rows, ids.len() as u64);
+                if deduplicate {
+                    assert_eq!(ids, ["c", "same", "b", "a", "d", "e"]);
+                } else {
+                    assert_eq!(
+                        ids,
+                        ["c", "same", "b", "same", "a", "same", "d", "same", "e", "same"]
+                    );
+                }
+            }
+        }
+        std::fs::remove_file(&tables.last().unwrap().path).unwrap();
+        let failure = db
+            .import(
+                tables,
+                MergeOptions::default(),
+                db.request("ordered", "binary", "replace"),
+            )
+            .await;
+        assert!(failure.is_err());
+        let count: i64 = db
+            .client
+            .query_one(
+                &format!("SELECT count(seq) FROM {}.ordered", db.schema),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 6);
+        db.cleanup().await;
+    });
+}

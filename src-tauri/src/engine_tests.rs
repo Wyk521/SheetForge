@@ -1178,3 +1178,55 @@ fn fast_export_preserves_typed_values_and_default_options_compatibility() {
             .fast_xlsx
     );
 }
+
+#[test]
+fn queued_export_discards_written_batches_on_a_late_input_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = scan_csv(
+        &dir,
+        "first.csv",
+        &format!("id,note\n{}", "001,甲\n".repeat(4097)),
+    );
+    let last = scan_csv(&dir, "last.csv", "id,note\n002,乙\n");
+    std::fs::remove_file(&last.path).unwrap();
+    let output = dir.path().join("existing.xlsx");
+    std::fs::write(&output, b"preserve").unwrap();
+    let error = merge_tables(
+        &[first, last],
+        &MergeOptions::default(),
+        &output,
+        &|_, _, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("last.csv"));
+    assert_eq!(std::fs::read(output).unwrap(), b"preserve");
+}
+
+#[test]
+fn identity_mapping_keeps_missing_cells_and_ignores_extra_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = scan_csv(&dir, "ragged.csv", "id,note\n001,\n002\n003,ok,ignored\n");
+    let mut rows = Vec::new();
+    crate::merge::stream_merged_rows(
+        &[table],
+        &MergeOptions::default(),
+        false,
+        &|_, _, _| {},
+        &AtomicBool::new(false),
+        |row| {
+            rows.push(row);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            [Some("001".into()), None],
+            [Some("002".into()), None],
+            [Some("003".into()), Some("ok".into())],
+        ]
+    );
+}

@@ -9,7 +9,9 @@ use super::{
 use crate::file_cache::{Cache, FileVersion};
 use crate::model::SourceTable;
 use anyhow::{bail, Context, Result};
-use calamine::{open_workbook, open_workbook_auto, Data, Ods, Reader, Sheets, Xls, Xlsb, Xlsx};
+use calamine::{
+    open_workbook, open_workbook_auto, Data, DataRef, Ods, Reader, Sheets, Xls, Xlsb, Xlsx,
+};
 use std::path::{Path, PathBuf};
 use std::{
     fs::File,
@@ -214,8 +216,7 @@ where
             .worksheet_cells_reader(sheet_name)
             .with_context(|| format!("无法读取工作表 {sheet_name}"))?;
         while let Some(cell) = bounds_reader.next_cell()? {
-            let value = Data::from(cell.get_value().clone());
-            if !is_effectively_empty(&value) {
+            if !empty_xlsx_cell(cell.get_value()) {
                 let column = cell.get_position().1;
                 base_column = Some(base_column.map_or(column, |base| base.min(column)));
                 if base_column == Some(0) {
@@ -247,11 +248,10 @@ where
 
     'cells: while let Some(cell) = reader.next_cell()? {
         let (row, column) = cell.get_position();
-        let value = Data::from(cell.get_value().clone());
         // Excel 经常会把“设置过格式但没有内容”的单元格写进 XML，
         // 甚至把它们放到 XFD 或很靠后的行。它们不能参与真实范围、表头
         // 或数据行的计算，否则会产生上万列和数百万空行。
-        if is_effectively_empty(&value) {
+        if empty_xlsx_cell(cell.get_value()) {
             continue;
         }
         if actual_start.is_none() {
@@ -291,7 +291,7 @@ where
         if current.len() <= relative_column {
             current.resize(relative_column + 1, Data::Empty);
         }
-        current[relative_column] = value;
+        current[relative_column] = Data::from(cell.get_value().clone());
     }
 
     if collecting && actual_start.is_some() && !current.is_empty() {
@@ -303,6 +303,19 @@ where
         actual_end,
         actual_columns,
     })
+}
+
+// Bounds scans still visit every cell after sampling the header. Borrow text
+// until we know the row is actually needed by the caller.
+fn empty_xlsx_cell(value: &DataRef<'_>) -> bool {
+    match value {
+        DataRef::Empty => true,
+        DataRef::SharedString(s) => s.trim().is_empty(),
+        DataRef::String(s) | DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => {
+            s.trim().is_empty()
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn is_effectively_empty(value: &Data) -> bool {

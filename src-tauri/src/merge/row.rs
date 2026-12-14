@@ -14,6 +14,7 @@ pub(super) fn is_blank_source_row(kind: SourceKind, values: &[CellValue]) -> boo
 pub(super) struct RowMapping {
     /// (源列、输出列、转换操作、是否可以从输入行直接移动值)。
     columns: Vec<(usize, usize, TransformOp, bool)>,
+    identity: bool,
     source_file: Option<String>,
     source_sheet: Option<String>,
     pub(super) label: String,
@@ -56,9 +57,17 @@ pub(super) fn build_row_mapping(
                 && source_use_count.get(&source_index).copied() == Some(1);
             (source_index, output_index, transform, can_move)
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let identity = plan.source_file_column.is_none()
+        && plan.source_sheet_column.is_none()
+        && columns.len() == plan.headers.len()
+        && columns
+            .iter()
+            .enumerate()
+            .all(|(i, &(src, dst, _, movable))| movable && src == i && dst == i);
 
     RowMapping {
+        identity,
         label: table.display_name(),
         columns,
         source_file: plan.source_file_column.map(|_| {
@@ -78,6 +87,16 @@ pub(super) fn mapped_row(
     plan: &OutputPlan,
 ) -> Vec<CellValue> {
     let mut values = values;
+    if row_mapping.identity && values.len() == plan.headers.len() {
+        // Empty strings in source cells become missing cells even when PG preserves
+        // explicit empty provenance strings. Match the general mapping below.
+        for value in &mut values {
+            if matches!(value, CellValue::Text(s) if s.is_empty()) {
+                *value = CellValue::Empty;
+            }
+        }
+        return values;
+    }
     let mut output = vec![CellValue::Empty; plan.headers.len()];
     for &(source_index, output_index, transform, can_move) in &row_mapping.columns {
         if source_index < values.len() {
@@ -195,7 +214,7 @@ impl CellValue {
             Self::Text(v) => Some(Cow::Borrowed(v)),
             Self::Integer(v) => Some(Cow::Owned(v.to_string())),
             Self::Number(v) => Some(Cow::Owned(v.to_string())),
-            Self::Boolean(v) => Some(Cow::Owned(v.to_string())),
+            Self::Boolean(v) => Some(Cow::Borrowed(if *v { "true" } else { "false" })),
             Self::DateTime {
                 year,
                 month,

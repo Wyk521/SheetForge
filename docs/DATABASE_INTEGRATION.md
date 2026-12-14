@@ -24,9 +24,17 @@ pg-table-importer 0.2.1 提交 `55c9f7df4897307121ac37f7066cc892d4c27ba4` 中实
 - `connection`：SSL 和 PostgreSQL 连接；
 - `table`：schema 校验、TEXT NULL 建表、append 前置检查、abort/append/truncate/replace、COPY FREEZE 和表持久性；
 - `identifier`：中文、关键字、双引号和超过 63 字节的字段名映射；
-- `copy_binary_encoder` / `copy_encoder`：8 MiB 批次的 PostgreSQL 二进制或文本 COPY 编码。
+- `copy_binary_encoder` / `copy_encoder`：PostgreSQL 二进制或文本 COPY 编码。单批在达到 2 MiB 后按整行发送，工作簿末尾可提前发送。
 
 连接配置路径和凭据服务名沿用 pg-table-importer，所以 GUI 与 CLI 可以共用已有连接。密码不会进入 TOML、合并方案、日志或完成事件。
+
+## 多工作簿导入
+
+当所有启用的来源都是 XLSX、XLSM 或 XLAM 工作簿，且没有开启整行去重时，程序按可用 CPU 数并行读取最多 4 个文件。同一工作簿的工作表共用读取器。所有文件使用同一套输出列计划，按文件首次出现的顺序、文件内的选表顺序送入同一条 COPY。目标表策略、事务、回滚和服务器行数核对保持不变。
+
+当前文件直接发送。排在后面的文件可以把已编码的完整批次写入系统临时目录，每个读取线程最多暂存 256 MiB。达到上限或临时目录无法写入时，线程等待前面的文件发送完毕。临时文件随句柄关闭而清理。共享字符串表等读取器内存另计，同时打开多个工作簿会提高内存峰值。
+
+单文件、混合格式、CSV 和启用整行去重的任务仍顺序读取。整行去重使用全局索引，确保不同文件之间的重复行只保留第一次出现的记录。
 
 ## 交互逻辑
 

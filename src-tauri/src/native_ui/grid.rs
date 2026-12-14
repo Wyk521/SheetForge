@@ -564,7 +564,7 @@ impl FastGridState {
 
         // 2. Frozen top column headers
         frame.surface(header_rect, theme.muted);
-        for col in first_col..last_col {
+        for (col, header) in headers.iter().enumerate().take(last_col).skip(first_col) {
             let x = body.x + self.edges[col] - sx;
             let w = self.widths[col];
             let clip = Rect::new(x + PAD_X, rect.y, (w - PAD_X * 2.0).max(0.0), HEADER_H)
@@ -572,7 +572,7 @@ impl FastGridState {
             frame.text(
                 header_font,
                 (x + PAD_X, header_baseline),
-                first_line(&headers[col]),
+                first_line(header),
                 theme.foreground,
                 clip,
             );
