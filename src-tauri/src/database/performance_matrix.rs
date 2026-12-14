@@ -258,7 +258,25 @@ fn run() -> Result<()> {
     let c = cases.into_iter().find(|c| c.name == name).unwrap();
     let dir = base.join("fixtures").join(&name);
     fs::create_dir_all(&dir)?;
-    let mut tables: Vec<SourceTable> = if stage == "generate" || stage == "scan" {
+    let pipeline = stage.ends_with("_pipeline");
+    let mut tables: Vec<SourceTable> = if pipeline {
+        let started = Instant::now();
+        let scanned = scan::scan_paths(sources(&dir, &c), |_| {});
+        assert!(scanned.warnings.is_empty(), "{:?}", scanned.warnings);
+        assert_eq!(scanned.tables.len(), c.files * c.sheets);
+        assert!(scanned.tables.iter().all(|t| t.headers.len() == c.cols));
+        println!("SCAN_MS {}", started.elapsed().as_secs_f64() * 1000.);
+        println!(
+            "CACHED {}",
+            scanned
+                .tables
+                .iter()
+                .filter_map(|t| t.scanned_rows.as_ref())
+                .map(|r| r.bytes())
+                .sum::<usize>()
+        );
+        scanned.tables
+    } else if stage == "generate" || stage == "scan" {
         Vec::new()
     } else {
         serde_json::from_slice(&fs::read(dir.join("tables.json"))?)?
@@ -310,7 +328,10 @@ fn run() -> Result<()> {
             "客户类别".into()
         };
     }
-    let stage = stage.trim_end_matches("_warm").to_owned();
+    let stage = stage
+        .trim_end_matches("_warm")
+        .trim_end_matches("_pipeline")
+        .to_owned();
     if stage == "source_preview_cached" {
         inspect::preview_source(&tables[0], 30)?;
     }

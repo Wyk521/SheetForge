@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::scan::{
     for_each_csv_row, for_each_xlsx_source_row, is_markup_workbook, is_xlsx_path,
-    open_detected_workbook, open_xlsx_workbook, read_markup_workbook,
+    open_detected_workbook, open_xlsx_workbook, read_markup_workbook, ScannedRows,
 };
 use anyhow::{anyhow, Context, Result};
 use calamine::{open_workbook_auto, Reader};
@@ -262,34 +262,54 @@ fn merge_appended<S: RowSink>(
                     .map(|(index, candidate)| (index, *candidate))
                     .collect::<Vec<_>>();
                 if is_xlsx_path(&table.path) {
-                    match open_xlsx_workbook(&table.path) {
+                    let cached = same_file
+                        .iter()
+                        .map(|(_, sheet)| ScannedRows::get(sheet))
+                        .collect::<Vec<_>>();
+                    let open = cached
+                        .iter()
+                        .any(Option::is_none)
+                        .then(|| open_xlsx_workbook(&table.path))
+                        .transpose();
+                    match open {
                         Ok(mut workbook) => {
-                            for &(sheet_index, sheet) in &same_file {
-                                for_each_xlsx_source_row(
-                                    &mut workbook,
-                                    &sheet.sheet_name,
-                                    sheet.header_row + sheet.header_rows - 1,
-                                    None,
-                                    |row| {
-                                        consume_append_row(
-                                            sheet,
-                                            row.into_iter()
-                                                .map(CellValue::from_calamine_owned)
-                                                .collect(),
-                                            &row_mappings[sheet_index],
-                                            options,
-                                            plan,
-                                            &mut dedup,
-                                            &filter,
-                                            &mut last_progress,
-                                            sink,
-                                            &mut current,
-                                            total,
-                                            emit,
-                                            cancel,
-                                        )
-                                    },
-                                )
+                            for (&(sheet_index, sheet), data) in same_file.iter().zip(cached) {
+                                let mut consume = |row| {
+                                    consume_append_row(
+                                        sheet,
+                                        row,
+                                        &row_mappings[sheet_index],
+                                        options,
+                                        plan,
+                                        &mut dedup,
+                                        &filter,
+                                        &mut last_progress,
+                                        sink,
+                                        &mut current,
+                                        total,
+                                        emit,
+                                        cancel,
+                                    )
+                                };
+                                let offset = sheet.header_row + sheet.header_rows - 1;
+                                if let Some(data) = data {
+                                    data.replay(offset, consume)
+                                } else {
+                                    for_each_xlsx_source_row(
+                                        workbook.as_mut().context("工作簿未打开")?,
+                                        &sheet.sheet_name,
+                                        offset,
+                                        None,
+                                        |row| {
+                                            consume(
+                                                row.into_iter()
+                                                    .map(CellValue::from_calamine_owned)
+                                                    .collect(),
+                                            )
+                                        },
+                                    )
+                                    .map(|_| ())
+                                }
                                 .with_context(|| format!("处理 {} 时失败", sheet.display_name()))?;
                             }
                         }
@@ -564,6 +584,7 @@ mod tests {
             transform: TransformOp::None,
         });
         let table = SourceTable {
+            scanned_rows: None,
             path: PathBuf::from("customers.csv"),
             sheet_name: "CSV".to_owned(),
             kind: SourceKind::Csv { delimiter: b',' },
@@ -591,6 +612,7 @@ mod tests {
     fn cancelled_merge_does_not_create_partial_output() {
         let headers = vec!["id".to_owned()];
         let table = SourceTable {
+            scanned_rows: None,
             path: PathBuf::from("does-not-need-to-exist.csv"),
             sheet_name: "CSV".to_owned(),
             kind: SourceKind::Csv { delimiter: b',' },
@@ -686,6 +708,7 @@ mod tests {
         mappings[0].target_name = "客户编号".to_owned();
         mappings[1].target_name = "客户姓名".to_owned();
         let table = SourceTable {
+            scanned_rows: None,
             path,
             sheet_name: "CSV".to_owned(),
             kind: SourceKind::Csv { delimiter: b',' },

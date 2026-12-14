@@ -47,6 +47,9 @@ pub struct ColumnMapping {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceTable {
+    /// Runtime only. Clones share the same blocks; saved schemes never contain source data.
+    #[serde(skip)]
+    pub(crate) scanned_rows: Option<std::sync::Arc<crate::scan::ScannedRows>>,
     pub path: PathBuf,
     pub sheet_name: String,
     pub kind: SourceKind,
@@ -358,6 +361,7 @@ mod tests {
     fn table(headers: &[&str]) -> SourceTable {
         let headers = headers.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         SourceTable {
+            scanned_rows: None,
             path: PathBuf::from("a.csv"),
             sheet_name: "CSV".to_owned(),
             kind: SourceKind::Csv { delimiter: b',' },

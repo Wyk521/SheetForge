@@ -9,13 +9,11 @@ use crate::{
         },
         copy_encoder::encode_copy_cells_row_into,
     },
-    scan::is_xlsx_path,
+    scan::{is_xlsx_path, ScannedRows},
 };
 use anyhow::{anyhow, Result};
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{Read, Seek, Write},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::sync_channel,
@@ -25,7 +23,6 @@ use std::{
 use tokio::sync::mpsc::Sender;
 
 const BATCH_BYTES: usize = 2 * 1024 * 1024;
-const LOOKAHEAD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_READERS: usize = 4;
 
 pub(super) struct Encoder<'a> {
@@ -71,6 +68,9 @@ impl Encoder<'_> {
         let parallel = readers > 1
             && !self.options.deduplicate
             && enabled.len() > 1
+            // Replaying compressed rows is much faster than reparsing XML. Let the
+            // bounded COPY channel pace a fully cached import without re-compressing it.
+            && enabled.iter().any(|t| ScannedRows::get(t).is_none())
             && enabled
                 .iter()
                 .all(|t| matches!(t.kind, SourceKind::Workbook) && is_xlsx_path(&t.path));
@@ -163,7 +163,8 @@ impl Encoder<'_> {
                 lanes.push(rx);
                 thread::Builder::new().spawn_scoped(scope, move || {
                     for index in (lane..groups.len()).step_by(readers) {
-                        let mut pending = Lookahead::default();
+                        let mut pending =
+                            Lookahead::new(crate::file_cache::buffer_budget(10, 256) / readers);
                         let mut forward = |chunk| {
                             tx.send(Ok(Part::Data(chunk)))
                                 .map_err(|_| anyhow!("COPY 接收端已停止"))
@@ -236,43 +237,39 @@ fn group_workbooks<'a>(tables: &[&'a SourceTable]) -> Vec<Vec<&'a SourceTable>> 
     groups
 }
 
-// Later files can finish parsing while the first one is still being copied.
-// Only complete batches are indexed. A full/unavailable temp directory falls
-// back to waiting for our turn, without dropping or re-encoding any rows.
-#[derive(Default)]
+// Only later workbooks queue compressed COPY data. On reaching the memory
+// limit, the synchronous send waits for its turn instead of spilling to disk.
 struct Lookahead {
-    file: Option<File>,
-    lengths: Vec<(usize, u64)>,
+    chunks: Vec<(Box<[u8]>, u64)>,
     bytes: usize,
+    limit: usize,
 }
 
 impl Lookahead {
+    fn new(limit: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
     fn push(&mut self, chunk: &Chunk) -> bool {
-        if chunk.data.len() > LOOKAHEAD_BYTES - self.bytes {
+        if self.bytes >= self.limit || chunk.data.len() > BATCH_BYTES * 2 {
             return false;
         }
-        if self.file.is_none() {
-            self.file = tempfile::tempfile().ok();
-        }
-        let Some(file) = &mut self.file else {
-            return false;
-        };
-        if file.write_all(&chunk.data).is_err() {
+        let data = lz4_flex::compress_prepend_size(&chunk.data).into_boxed_slice();
+        if data.len() > self.limit - self.bytes {
             return false;
         }
-        self.lengths.push((chunk.data.len(), chunk.rows));
-        self.bytes += chunk.data.len();
+        self.bytes += data.len();
+        self.chunks.push((data, chunk.rows));
         true
     }
 
     fn drain(&mut self, send: &mut impl FnMut(Chunk) -> Result<()>) -> Result<()> {
-        let Some(mut file) = self.file.take() else {
-            return Ok(());
-        };
-        file.rewind()?;
-        for (len, rows) in self.lengths.drain(..) {
-            let mut data = vec![0; len];
-            file.read_exact(&mut data)?;
+        for (compressed, rows) in self.chunks.drain(..) {
+            let data = lz4_flex::decompress_size_prepended(&compressed)?;
             send(Chunk { data, rows })?;
         }
         self.bytes = 0;
@@ -288,15 +285,20 @@ mod tests {
 
     #[test]
     fn bounded_lookahead_replays_complete_chunks_once() {
-        let mut pending = Lookahead::default();
+        let mut disabled = Lookahead::new(0);
+        assert!(!disabled.push(&Chunk {
+            data: vec![1],
+            rows: 1
+        }));
+        assert!(disabled.chunks.is_empty());
+        let mut pending = Lookahead::new(64);
         for rows in [2, 3] {
             assert!(pending.push(&Chunk {
                 data: vec![rows as u8; 5],
                 rows
             }));
         }
-        // Force the budget boundary without allocating hundreds of MiB.
-        pending.bytes = LOOKAHEAD_BYTES - 1;
+        pending.limit = pending.bytes + 1;
         assert!(!pending.push(&Chunk {
             data: vec![4; 2],
             rows: 4
@@ -311,7 +313,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(seen, [(2, vec![2; 5]), (3, vec![3; 5])]);
-        assert!(pending.file.is_none());
+        assert!(pending.chunks.is_empty());
         assert_eq!(pending.bytes, 0);
     }
 
@@ -334,6 +336,10 @@ mod tests {
             }
             wb.save(&path).unwrap();
             tables.extend(scan_file(&path).unwrap().0);
+        }
+        // Exercise partial cache hits within the same workbook.
+        for table in tables.iter_mut().step_by(2) {
+            table.scanned_rows = None;
         }
         // The original pipeline groups non-adjacent sheets by first file occurrence.
         tables.swap(1, 4);

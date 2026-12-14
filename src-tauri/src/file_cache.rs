@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, time::SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FileVersion {
-    size: u64,
+    pub(crate) size: u64,
     modified: SystemTime,
     created: Option<SystemTime>,
     #[cfg(unix)]
@@ -88,6 +88,32 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Cache<K, V> {
             }
         });
     }
+}
+
+/// Keep headroom for workbook string tables, the UI and the local database.
+/// Sample at most once per second, even with thousands of small workbooks.
+pub(crate) fn buffer_budget(divisor: u64, max_mib: usize) -> usize {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let Ok(mut sample) = LAST.lock() else {
+        return 0;
+    };
+    let available = match *sample {
+        Some((at, bytes)) if at.elapsed() < Duration::from_secs(1) => bytes,
+        _ => {
+            let Ok(mut system) = sysinfo::System::new() else {
+                return 0;
+            };
+            system.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
+            let bytes = system.available_memory();
+            *sample = Some((Instant::now(), bytes));
+            bytes
+        }
+    };
+    (available.saturating_sub(512 * 1024 * 1024) / divisor).min((max_mib as u64) << 20) as usize
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ pub(super) fn source_table_from_headers(
     estimated_rows: u64,
 ) -> SourceTable {
     SourceTable {
+        scanned_rows: None,
         path: path.to_owned(),
         sheet_name,
         kind: SourceKind::Workbook,

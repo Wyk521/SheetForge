@@ -142,6 +142,7 @@ mod tests {
             format_version: 1,
             name: "测试方案".to_owned(),
             tables: vec![SourceTable {
+                scanned_rows: None,
                 path: PathBuf::from("a.csv"),
                 sheet_name: "CSV".to_owned(),
                 kind: SourceKind::Csv { delimiter: b',' },

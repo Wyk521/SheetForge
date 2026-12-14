@@ -1230,3 +1230,96 @@ fn identity_mapping_keeps_missing_cells_and_ignores_extra_fields() {
         ]
     );
 }
+
+#[test]
+fn scanned_xlsx_reuses_raw_rows_and_applies_current_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replay.xlsx");
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet_with_constant_memory().unwrap();
+    ws.write_string(2, 6, "标题").unwrap();
+    ws.write_row(3, 3, ["id", "name", "flag"]).unwrap();
+    ws.write_string(4, 4, " Alpha ").unwrap();
+    ws.write_boolean(4, 5, true).unwrap();
+    ws.write_string(6, 3, "007").unwrap();
+    // The true left edge isn't visible even in the first 20 rows.
+    ws.write_string(30, 2, "末行").unwrap();
+    wb.save(&path).unwrap();
+    let mut table = scan_file(&path).unwrap().0.remove(0);
+    assert_eq!(table.headers.len(), 5);
+    assert_eq!(table.headers[1], "id");
+    assert_eq!(table.estimated_rows, 27);
+    table.mappings[2].transform = TransformOp::Uppercase;
+    let options = MergeOptions {
+        output_order: vec!["name".into(), "id".into()],
+        include_source_sheet: true,
+        ..Default::default()
+    };
+    let serialized = serde_json::to_string(&table).unwrap();
+    assert!(!serialized.contains("scanned_rows"));
+    let uncached: SourceTable = serde_json::from_str(&serialized).unwrap();
+    assert!(uncached.scanned_rows.is_none());
+    let cached_rows = merge_and_read_cells(vec![table.clone()], options.clone());
+    assert_eq!(cached_rows, merge_and_read_cells(vec![uncached], options));
+    assert_eq!(cached_rows.len(), 4);
+    assert_eq!(cached_rows[1][0], Data::String("ALPHA".into()));
+    assert_eq!(cached_rows[2][1], Data::String("007".into()));
+    assert_eq!(cached_rows[3][2], Data::String("末行".into()));
+    if let Some(data) = &table.scanned_rows {
+        data.invalidate();
+        assert!(crate::scan::ScannedRows::get(&table).is_none());
+    }
+}
+
+#[test]
+fn changed_or_deleted_workbook_cannot_replay_old_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_workbook(&dir, "replace.xlsx", &[&["id"], &["old"]]);
+    let table = scan_file(&path).unwrap().0.remove(0);
+    make_workbook(&dir, "replace.xlsx", &[&["id"], &["new value"], &["more"]]);
+    assert!(crate::scan::ScannedRows::get(&table).is_none());
+    let rows = merge_and_read(vec![table.clone()], MergeOptions::default());
+    assert_eq!(rows[1], ["new value"]);
+    assert_eq!(rows.len(), 3);
+    std::fs::remove_file(&path).unwrap();
+    assert!(crate::merge::stream_merged_cells(
+        &[table],
+        &MergeOptions::default(),
+        &|_, _, _| {},
+        &AtomicBool::new(false),
+        |_| panic!("deleted workbook was replayed")
+    )
+    .is_err());
+}
+
+#[cfg(feature = "cpui-ui")]
+#[test]
+fn changed_header_reuses_sheet_bounds_and_skips_new_header_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headers.xlsx");
+    let mut wb = Workbook::new();
+    let sheet = wb.add_worksheet();
+    sheet.write_string(1, 4, "报表").unwrap();
+    sheet.write_row(2, 2, ["订单", "客户"]).unwrap();
+    sheet.write_row(3, 2, ["编号", "名称"]).unwrap();
+    sheet.write_row(4, 2, ["0007", "甲"]).unwrap();
+    sheet.write_string(60, 1, "尾行").unwrap();
+    wb.save(&path).unwrap();
+    let table = scan_file(&path).unwrap().0.remove(0);
+    let mut result = crate::scan::reload_tables(vec![(0, table.clone())], 2, 2);
+    assert!(result.failures.is_empty());
+    let reloaded = result.tables.remove(0).table;
+    assert_eq!(reloaded.estimated_rows, 57);
+    assert_eq!(reloaded.headers.len(), 4);
+    assert_eq!(reloaded.headers[1], "订单 / 编号");
+    if let Some(rows) = &table.scanned_rows {
+        assert!(std::sync::Arc::ptr_eq(
+            rows,
+            reloaded.scanned_rows.as_ref().unwrap()
+        ));
+    }
+    let rows = merge_and_read(vec![reloaded], MergeOptions::default());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1][1], "0007");
+    assert_eq!(rows[2][0], "尾行");
+}

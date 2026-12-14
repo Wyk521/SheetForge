@@ -130,6 +130,7 @@ pub(super) fn scan_csv(
     let headers = combine_header_rows(&header_parts);
     let estimated_rows = count_remaining_csv_rows(path, delimiter, header_row + header_rows - 1)?;
     Ok(SourceTable {
+        scanned_rows: None,
         path: path.to_owned(),
         sheet_name: "CSV".to_owned(),
         kind: SourceKind::Csv { delimiter },

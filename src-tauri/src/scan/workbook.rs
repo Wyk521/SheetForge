@@ -1,4 +1,5 @@
 use super::{
+    cached_rows::Capture,
     format::{is_markup_workbook, is_xlsx_path, workbook_format, WorkbookFormat},
     header::{
         combine_header_rows_with_width, recommend_header, source_table_from_headers,
@@ -100,25 +101,25 @@ pub(crate) struct XlsxStreamBounds {
     pub(crate) actual_columns: Option<(u32, u32)>,
 }
 
-type OriginKey = (PathBuf, String, FileVersion);
-static XLSX_COLUMN_ORIGINS: OnceLock<Mutex<Cache<OriginKey, u32>>> = OnceLock::new();
-pub(super) fn clear_origin(path: &Path) {
-    if let Some(cache) = XLSX_COLUMN_ORIGINS.get() {
+type BoundsKey = (PathBuf, String, FileVersion);
+static XLSX_BOUNDS: OnceLock<Mutex<Cache<BoundsKey, XlsxStreamBounds>>> = OnceLock::new();
+pub(super) fn clear_bounds(path: &Path) {
+    if let Some(cache) = XLSX_BOUNDS.get() {
         if let Ok(mut cache) = cache.lock() {
             cache.retain(|(file, _, _)| file != path);
         }
     }
 }
-fn origin_key(workbook: &XlsxWorkbook, sheet: &str) -> Option<OriginKey> {
+fn bounds_key(workbook: &XlsxWorkbook, sheet: &str) -> Option<BoundsKey> {
     Some((
         workbook.path.clone(),
         sheet.to_owned(),
         workbook.version.clone()?,
     ))
 }
-fn xlsx_origin(workbook: &XlsxWorkbook, sheet: &str) -> Option<u32> {
-    let key = origin_key(workbook, sheet)?;
-    XLSX_COLUMN_ORIGINS.get()?.lock().ok()?.get(&key)
+fn cached_bounds(workbook: &XlsxWorkbook, sheet: &str) -> Option<XlsxStreamBounds> {
+    let key = bounds_key(workbook, sheet)?;
+    XLSX_BOUNDS.get()?.lock().ok()?.get(&key)
 }
 pub(crate) fn for_each_xlsx_source_row<F>(
     workbook: &mut XlsxWorkbook,
@@ -131,26 +132,35 @@ where
     F: FnMut(Vec<Data>) -> Result<()>,
 {
     workbook.unchanged()?;
-    let origin = xlsx_origin(workbook, sheet);
+    // Header changes only need a few rows when this version was scanned before.
+    let known = cached_bounds(workbook, sheet);
+    let origin = known.and_then(|b| b.actual_columns).map(|(left, _)| left);
     let bounds = read_xlsx_rows(
         &mut workbook.inner,
         sheet,
         offset,
         limit,
         origin,
-        true,
+        known.is_none(),
         callback,
     )?;
     workbook.unchanged()?;
-    if let (Some(key), Some((column, _))) = (origin_key(workbook, sheet), bounds.actual_columns) {
-        if let Ok(mut cache) = XLSX_COLUMN_ORIGINS
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    remember_bounds(workbook, sheet, &bounds);
+    Ok(bounds)
+}
+
+fn remember_bounds(workbook: &XlsxWorkbook, sheet: &str, bounds: &XlsxStreamBounds) {
+    if let (Some(key), Some(_)) = (bounds_key(workbook, sheet), bounds.actual_columns) {
+        if let Ok(mut cache) = XLSX_BOUNDS
             .get_or_init(|| Mutex::new(Cache::new(1024, 1024 * 1024)))
             .lock()
         {
-            cache.insert(key, column, 512);
+            cache.insert(key, *bounds, 512);
         }
     }
-    Ok(bounds)
 }
 
 /// Read an XLSX worksheet one row at a time without materializing the full Range.
@@ -184,7 +194,9 @@ where
     F: FnMut(Vec<Data>) -> Result<()>,
 {
     workbook.unchanged()?;
-    let origin = xlsx_origin(workbook, sheet_name);
+    let origin = cached_bounds(workbook, sheet_name)
+        .and_then(|b| b.actual_columns)
+        .map(|(left, _)| left);
     read_xlsx_rows(
         &mut workbook.inner,
         sheet_name,
@@ -376,23 +388,81 @@ pub(super) fn scan_xlsx_auto_headers(path: &Path) -> Result<Vec<SourceTable>> {
     }
 }
 
+// Sampling before we know the left edge must keep absolute column indices.
+// This also avoids a second complete bounds pass on sheets starting after A.
+fn scan_sheet(
+    workbook: &mut XlsxWorkbook,
+    name: &str,
+) -> Result<(Vec<Vec<String>>, XlsxStreamBounds, Option<Capture>)> {
+    workbook.unchanged()?;
+    let mut capture = workbook
+        .version
+        .as_ref()
+        .and_then(|v| Capture::start(v.size / workbook.sheet_names().len().max(1) as u64));
+    let mut samples = Vec::<Vec<(usize, String)>>::new();
+    let mut bounds = XlsxStreamBounds {
+        actual_start: None,
+        actual_end: None,
+        actual_columns: None,
+    };
+    let mut reader = workbook
+        .worksheet_cells_reader(name)
+        .with_context(|| format!("无法读取工作表 {name}"))?;
+    while let Some(cell) = reader.next_cell()? {
+        let value = cell.get_value();
+        if empty_xlsx_cell(value) {
+            continue;
+        }
+        let (row, col) = cell.get_position();
+        let first = bounds.actual_start.get_or_insert((row, col)).0;
+        let index = row.saturating_sub(first);
+        bounds.actual_end = Some((row, col));
+        bounds.actual_columns = Some(match bounds.actual_columns {
+            None => (col, col),
+            Some((left, right)) => (left.min(col), right.max(col)),
+        });
+        if (index as usize) < AUTO_HEADER_ROWS {
+            samples.resize_with(samples.len().max(index as usize + 1), Vec::new);
+            samples[index as usize].push((col as usize, Data::from(value.clone()).to_string()));
+        }
+        if let Some(builder) = capture.as_mut() {
+            if builder.cell(index, col, value).is_none() {
+                capture = None;
+            }
+        }
+    }
+    drop(reader);
+    workbook.unchanged()?;
+    remember_bounds(workbook, name, &bounds);
+    let origin = bounds.actual_columns.map_or(0, |(left, _)| left as usize);
+    samples.resize_with(
+        AUTO_HEADER_ROWS.min(xlsx_estimated_rows(&bounds, 0) as usize),
+        Vec::new,
+    );
+    let rows = samples
+        .into_iter()
+        .map(|cells| {
+            let mut row = Vec::new();
+            for (col, text) in cells {
+                let i = col - origin;
+                if row.len() <= i {
+                    row.resize(i + 1, String::new());
+                }
+                row[i] = text;
+            }
+            row
+        })
+        .collect();
+    Ok((rows, bounds, capture))
+}
+
 pub(super) fn scan_xlsx_reader_auto_headers(
     path: &Path,
     mut workbook: XlsxWorkbook,
 ) -> Result<Vec<SourceTable>> {
     let mut result = Vec::new();
     for sheet_name in workbook.sheet_names().to_vec() {
-        let mut sample_rows = Vec::new();
-        let bounds = for_each_xlsx_source_row(
-            &mut workbook,
-            &sheet_name,
-            0,
-            Some(AUTO_HEADER_ROWS),
-            |row| {
-                sample_rows.push(row.iter().map(Data::to_string).collect::<Vec<_>>());
-                Ok(())
-            },
-        )?;
+        let (sample_rows, bounds, capture) = scan_sheet(&mut workbook, &sheet_name)?;
         if sample_rows.is_empty() {
             continue;
         }
@@ -405,7 +475,7 @@ pub(super) fn scan_xlsx_reader_auto_headers(
             .collect::<Vec<_>>();
         let headers = combine_header_rows_with_width(&header_parts, xlsx_actual_width(&bounds));
         let estimated_rows = xlsx_estimated_rows(&bounds, suggested);
-        result.push(source_table_from_headers(
+        let mut table = source_table_from_headers(
             path,
             sheet_name,
             suggested,
@@ -413,7 +483,13 @@ pub(super) fn scan_xlsx_reader_auto_headers(
             suggested,
             headers,
             estimated_rows,
-        ));
+        );
+        if let (Some(capture), Some(version), Some((origin, _))) =
+            (capture, workbook.version.clone(), bounds.actual_columns)
+        {
+            table.scanned_rows = capture.finish(&table, version, origin);
+        }
+        result.push(table);
     }
     Ok(result)
 }

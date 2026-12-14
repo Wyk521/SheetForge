@@ -676,6 +676,7 @@ mod cache_tests {
     #[test]
     fn zero_row_preview_does_not_open_source() {
         let table = crate::model::SourceTable {
+            scanned_rows: None,
             path: "missing.xlsx".into(),
             sheet_name: "missing".into(),
             kind: SourceKind::Workbook,

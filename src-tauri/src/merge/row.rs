@@ -177,7 +177,7 @@ impl RowFilter {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CellValue {
     Empty,
     Text(String),

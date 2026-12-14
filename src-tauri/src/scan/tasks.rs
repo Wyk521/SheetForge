@@ -56,10 +56,20 @@ pub(crate) fn scan_paths(
     paths.sort();
     paths.dedup();
     let total = paths.len();
+    // Extra readers help absorb compression cost on multi-core machines.
+    // Keep the previous ceiling for range readers and low-memory systems.
+    let limit = if total > 4
+        && paths.iter().all(|p| super::is_xlsx_path(p))
+        && crate::file_cache::buffer_budget(1, 2048) >= 2048 * 1024 * 1024
+    {
+        6
+    } else {
+        4
+    };
     let workers = std::thread::available_parallelism()
         .map(|value| value.get())
         .unwrap_or(2)
-        .clamp(1, 4)
+        .clamp(1, limit)
         .min(total.max(1));
     let queue = Arc::new(Mutex::new(VecDeque::from(paths)));
     let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -192,6 +202,9 @@ pub(crate) fn reload_tables(
         };
         match result {
             Ok(mut table) => {
+                if super::ScannedRows::get(&source).is_some() {
+                    table.scanned_rows = source.scanned_rows.clone();
+                }
                 table.enabled = source.enabled;
                 preserve_mappings(&source, &mut table);
                 tables.push(TableReloadedDto { index, table });

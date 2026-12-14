@@ -279,6 +279,9 @@ pub(super) fn read_sources(paths: Vec<PathBuf>, worker: &Worker) -> Result<Compl
 
 pub(super) fn source_preview(table: SourceTable, refresh: bool) -> Result<Completed> {
     if refresh {
+        if let Some(rows) = &table.scanned_rows {
+            rows.invalidate();
+        }
         inspect::invalidate_source_preview(&table.path);
     }
     Ok(Completed::Source(inspect::preview_source(&table, 30)?))

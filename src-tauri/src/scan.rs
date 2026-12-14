@@ -1,4 +1,6 @@
 //! Compatibility entry and source reload coordination. Parsers are independent of Tauri.
+mod cached_rows;
+pub(crate) use cached_rows::ScannedRows;
 mod csv;
 mod discovery;
 mod format;
@@ -25,7 +27,9 @@ pub(crate) use markup::read_markup_workbook;
 pub(crate) use markup::MarkupSheet;
 use std::{collections::HashSet, path::Path};
 #[cfg(feature = "cpui-ui")]
-pub(crate) use tasks::{reload_tables, scan_paths};
+pub(crate) use tasks::reload_tables;
+#[cfg(any(test, feature = "cpui-ui"))]
+pub(crate) use tasks::scan_paths;
 #[cfg(feature = "legacy-ui")]
 pub use tasks::{spawn_group_reload, spawn_scan, spawn_table_reload};
 #[cfg(feature = "legacy-ui")]
@@ -45,7 +49,7 @@ use workbook::{scan_workbook_auto_headers, scan_workbook_sheet, scan_xlsx_auto_h
 
 pub(crate) fn invalidate_cached_source(path: &Path) {
     csv::clear_encoding(path);
-    workbook::clear_origin(path);
+    workbook::clear_bounds(path);
 }
 pub fn scan_file(path: &Path) -> Result<(Vec<SourceTable>, Vec<String>)> {
     match path
