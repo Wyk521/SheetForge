@@ -93,6 +93,7 @@ enum UpdateTask {
         rx: mpsc::Receiver<anyhow::Result<(updater::UpdateManifest, bool)>>,
     },
     Install {
+        control: Arc<updater::DownloadControl>,
         progress: Arc<Mutex<(u64, u64)>>,
         rx: mpsc::Receiver<anyhow::Result<()>>,
     },
@@ -100,7 +101,6 @@ enum UpdateTask {
 
 #[derive(Default)]
 struct UpdateState {
-    #[cfg_attr(test, allow(dead_code))]
     auto_checked: bool,
     task: Option<UpdateTask>,
     available: Option<updater::UpdateManifest>,
@@ -112,6 +112,10 @@ struct UpdateState {
 }
 
 impl UpdateState {
+    fn should_check_on_startup(&mut self, enabled: bool) -> bool {
+        !std::mem::replace(&mut self.auto_checked, true) && enabled
+    }
+
     fn is_checking(&self) -> bool {
         matches!(self.task, Some(UpdateTask::Check { .. }))
     }
@@ -225,17 +229,29 @@ impl SheetForge {
                     tables.len(),
                     warnings.len()
                 ));
-                let mut known: std::collections::HashSet<_> = self
+                let mut known: std::collections::HashMap<_, _> = self
                     .sources
                     .iter()
-                    .map(|table| (table.path.clone(), table.sheet_name.clone()))
+                    .enumerate()
+                    .map(|(index, table)| ((table.path.clone(), table.sheet_name.clone()), index))
                     .collect();
                 let old_count = self.sources.len();
-                self.sources.extend(
-                    tables.into_iter().filter(|table| {
-                        known.insert((table.path.clone(), table.sheet_name.clone()))
-                    }),
-                );
+                let mut refreshed = 0;
+                for mut table in tables {
+                    let key = (table.path.clone(), table.sheet_name.clone());
+                    if let Some(&index) = known.get(&key) {
+                        let previous = &self.sources[index];
+                        if previous.scanned_version != table.scanned_version {
+                            crate::scan::preserve_mappings(previous, &mut table);
+                            table.enabled = previous.enabled;
+                            self.sources[index] = table;
+                            refreshed += 1;
+                        }
+                    } else {
+                        known.insert(key, self.sources.len());
+                        self.sources.push(table);
+                    }
+                }
                 config::append_log(&format!("数据源现有 {} 张表", self.sources.len()));
                 if old_count == 0 {
                     self.warnings = warnings;
@@ -243,7 +259,9 @@ impl SheetForge {
                     merge_warnings(&mut self.warnings, warnings);
                 }
                 let added = self.sources.len() - old_count;
-                self.status = if added == 0 && !self.warnings.is_empty() {
+                self.status = if refreshed > 0 {
+                    format!("已添加 {added} 张表，重新扫描 {refreshed} 张表，请核对表头和映射")
+                } else if added == 0 && !self.warnings.is_empty() {
                     "未添加数据表，请查看读取提示".into()
                 } else {
                     format!("已添加 {added} 张表")
@@ -263,7 +281,6 @@ impl SheetForge {
                         *slot = item.table;
                     }
                 }
-                self.source_view.clear_header_drafts();
                 if count == 0 && !result.failures.is_empty() {
                     self.report_error(result.failures.join("\n"));
                 } else {
@@ -273,7 +290,14 @@ impl SheetForge {
                 self.source_view.rebuild(&self.sources);
                 self.refresh_plan();
             }
-            Ok(Completed::Source(preview)) => self.source_preview = Some(preview),
+            Ok(Completed::Source(preview, refreshed)) => {
+                if let (Some(index), Some(table)) = (self.source_preview_index, refreshed) {
+                    self.sources[index] = *table;
+                    self.source_view.rebuild(&self.sources);
+                    self.refresh_plan();
+                }
+                self.source_preview = Some(preview);
+            }
             Ok(Completed::Preview(preview)) => {
                 self.output_view.set_preview(&preview);
                 self.preview = Some(preview);
@@ -557,11 +581,13 @@ impl SheetForge {
         self.update.status = "正在下载更新…".into();
         let progress = Arc::new(Mutex::new((0_u64, manifest.size)));
         let worker_progress = progress.clone();
+        let control = Arc::new(updater::DownloadControl::default());
+        let worker_control = control.clone();
         let waker = ui.waker();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                updater::download_and_replace(&manifest, |downloaded, total| {
+                updater::download_and_replace(&manifest, &worker_control, |downloaded, total| {
                     if let Ok(mut slot) = worker_progress.lock() {
                         *slot = (downloaded, total);
                     }
@@ -572,13 +598,19 @@ impl SheetForge {
             let _ = tx.send(result);
             waker.wake();
         });
-        self.update.task = Some(UpdateTask::Install { progress, rx });
+        self.update.task = Some(UpdateTask::Install {
+            control,
+            progress,
+            rx,
+        });
     }
 
     fn poll_update(&mut self, ui: &mut Ui<'_>) {
-        #[cfg(not(test))]
-        if !self.update.auto_checked {
-            self.update.auto_checked = true;
+        if self
+            .update
+            .should_check_on_startup(self.settings.check_updates)
+            && !cfg!(test)
+        {
             self.start_update_check(ui, true);
         }
 
@@ -596,7 +628,7 @@ impl SheetForge {
                     Err(anyhow::anyhow!("检查更新通道已断开")),
                 )),
             },
-            Some(UpdateTask::Install { progress, rx }) => {
+            Some(UpdateTask::Install { progress, rx, .. }) => {
                 if let Ok(slot) = progress.lock() {
                     self.update.downloaded = slot.0;
                     self.update.total = slot.1;
@@ -1166,6 +1198,14 @@ impl SheetForge {
                         .muted();
                 }
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if let Some(UpdateTask::Install { control, .. }) = &self.update.task {
+                        if control.can_cancel()
+                            && ui.button("取消下载").outline().clicked()
+                            && control.cancel()
+                        {
+                            self.update.status = "正在取消下载…".into();
+                        }
+                    }
                     if !installing && ui.button("稍后再说").ghost().clicked() {
                         close_update = true;
                     }

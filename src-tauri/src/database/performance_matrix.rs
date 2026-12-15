@@ -294,6 +294,12 @@ fn run() -> Result<()> {
     } else {
         serde_json::from_slice(&fs::read(dir.join("tables.json"))?)?
     };
+    // File revisions are runtime-only and are omitted from serialized fixtures.
+    for table in &mut tables {
+        if table.scanned_version.is_none() {
+            table.scanned_version = Some(crate::scan::version(&table.path)?);
+        }
+    }
     let mut opts = MergeOptions::default();
     if stage.contains("filter") {
         opts.filter_column = header(
@@ -352,7 +358,8 @@ fn run() -> Result<()> {
     let result: Value = match stage.as_str() {
         "generate" => generate(&dir, &c)?,
         "discover" => {
-            let paths = scan::collect_folder(&dir.join("sources"));
+            let (paths, warnings) = scan::collect_folder(&dir.join("sources"));
+            assert!(warnings.is_empty(), "{warnings:?}");
             assert_eq!(paths.len(), c.files);
             json!({"files":paths.len()})
         }

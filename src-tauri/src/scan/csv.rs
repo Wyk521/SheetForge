@@ -130,6 +130,7 @@ pub(super) fn scan_csv(
     let headers = combine_header_rows(&header_parts);
     let estimated_rows = count_remaining_csv_rows(path, delimiter, header_row + header_rows - 1)?;
     Ok(SourceTable {
+        scanned_version: None,
         scanned_rows: None,
         path: path.to_owned(),
         sheet_name: "CSV".to_owned(),
@@ -259,16 +260,12 @@ pub fn decode_csv_field_with_quality(bytes: &[u8], encoding: &'static Encoding) 
     (value.into_owned(), had_errors)
 }
 
-pub fn for_each_csv_row<F>(
-    path: &Path,
+/// Preview, preflight and export must consume the same ordered header.
+pub(crate) fn open_csv_data(
+    table: &SourceTable,
     delimiter: u8,
-    header_row: usize,
-    header_rows: usize,
-    mut callback: F,
-) -> Result<()>
-where
-    F: FnMut(Vec<String>) -> Result<()>,
-{
+) -> Result<(csv::Reader<File>, &'static Encoding)> {
+    let path = &table.path;
     let encoding = csv_encoding(path)?;
     let mut reader = ReaderBuilder::new()
         .has_headers(false)
@@ -276,12 +273,47 @@ where
         .delimiter(delimiter)
         .from_path(path)?;
     let mut record = ByteRecord::new();
-    for _ in 0..header_row.max(1) + header_rows.clamp(1, 3) - 1 {
+    let skipped = table.header_row + table.header_rows - 1;
+    let mut parts = Vec::new();
+    for i in 1..=skipped {
         if !reader.read_byte_record(&mut record)? {
-            return Ok(());
+            anyhow::bail!("CSV 缺失第 {i} 行表头，请重新扫描");
+        }
+        if i >= table.header_row {
+            parts.push(
+                record
+                    .iter()
+                    .map(|v| decode_csv_field(v, encoding))
+                    .collect(),
+            );
         }
     }
+    if combine_header_rows(&parts) != table.headers {
+        anyhow::bail!("CSV 表头或列顺序已变化，请重新扫描");
+    }
+    Ok((reader, encoding))
+}
+
+pub fn for_each_csv_row<F>(table: &SourceTable, delimiter: u8, mut callback: F) -> Result<()>
+where
+    F: FnMut(Vec<String>) -> Result<()>,
+{
+    let (mut reader, encoding) = open_csv_data(table, delimiter)?;
+    let mut record = ByteRecord::new();
+    let mut line = table.header_row + table.header_rows - 1;
     while reader.read_byte_record(&mut record)? {
+        line += 1;
+        if record
+            .iter()
+            .skip(table.headers.len())
+            .any(|f| !decode_csv_field(f, encoding).trim().is_empty())
+        {
+            anyhow::bail!(
+                "第 {line} 条记录有 {} 列，超出表头的 {} 列，已停止输出",
+                record.len(),
+                table.headers.len()
+            );
+        }
         callback(
             record
                 .iter()

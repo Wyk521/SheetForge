@@ -131,11 +131,9 @@ fn postgres_integration_copy_formats_preserve_null_empty_and_escaping() {
         let mut table = source(
             &dir,
             "input.csv",
-            "id,note,missing\n001,\"中文\t反斜杠\\N\n第二行\",\n002,,\n",
+            "id,note,missing\n001,\"中文\t反斜杠\\N\n第二行\",\"\"\n002,\n",
         );
-        // A CSV source can have an empty sheet label. It becomes an explicit Text("")
-        // provenance cell; blank input cells remain Empty in the shared row mapper.
-        table.sheet_name.clear();
+        table.mappings[1].transform = TransformOp::Trim;
         let options = MergeOptions {
             include_source_sheet: true,
             ..Default::default()
@@ -168,17 +166,11 @@ fn postgres_integration_copy_formats_preserve_null_empty_and_escaping() {
                     .unwrap();
                 assert_eq!(rows[0].get::<_, String>(0), "001");
                 assert_eq!(rows[0].get::<_, String>(1), "中文\t反斜杠\\N\n第二行");
-                // The shared mapper represents blank source cells as missing, preserving existing NULL semantics.
-                let empty: Option<String> = None;
+                let empty = (!nulls).then(String::new);
                 assert_eq!(rows[0].get::<_, Option<String>>(2), empty);
                 assert_eq!(rows[1].get::<_, Option<String>>(1), empty);
-                for row in &rows {
-                    assert_eq!(
-                        row.get::<_, Option<String>>(3),
-                        if nulls { None } else { Some(String::new()) },
-                        "empty text obeys empty_as_null; missing input cells are always NULL"
-                    );
-                }
+                assert_eq!(rows[1].get::<_, Option<String>>(2), None);
+                assert_eq!(rows[1].get::<_, String>(3), "CSV");
             }
         }
         db.cleanup().await;
@@ -774,7 +766,6 @@ fn postgres_integration_workbook_order_dedup_and_late_failure() {
     });
 }
 
-#[cfg(feature = "cpui-ui")]
 #[test]
 #[ignore = "only for a disposable cluster explicitly identified by SHEETFORGE_WAL_TEST_DATA"]
 fn wal_setting_on_disposable_cluster() {
@@ -811,5 +802,109 @@ fn wal_setting_on_disposable_cluster() {
             assert_eq!(before, "64MB");
             assert!(super::apply_wal_buffers(&client).await.unwrap().contains("未修改"));
         }
+    });
+}
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL 17 service"]
+fn postgres_integration_destructive_imports_reject_changed_and_empty_inputs() {
+    run(async {
+        let db = Database::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let target = format!("{}.guarded", db.schema);
+        db.client.batch_execute(&format!("CREATE TABLE {target}(id text,note text); INSERT INTO {target} VALUES ('keep','original')")).await.unwrap();
+        for mode in ["truncate", "replace"] {
+            for format in ["binary", "text"] {
+                for changed in [Some("note,id\nok,001\n"), Some(""), None] {
+                    let table = source(&dir, "input.csv", "id,note\n001,ok\n");
+                    let mut opts = MergeOptions::default();
+                    if let Some(content) = changed {
+                        std::fs::write(&table.path, content).unwrap();
+                    } else {
+                        opts.filter_text = "no match".into();
+                    }
+                    let err = db
+                        .import(vec![table], opts, db.request("guarded", format, mode))
+                        .await
+                        .err()
+                        .expect("must preserve original table");
+                    assert!(
+                        err.to_string().contains(if changed.is_some() {
+                            "变化"
+                        } else {
+                            "回滚"
+                        }),
+                        "{err:#}"
+                    );
+                    let row = db
+                        .client
+                        .query_one(&format!("SELECT id,note FROM {target}"), &[])
+                        .await
+                        .unwrap();
+                    assert_eq!(row.get::<_, String>(0), "keep");
+                    assert_eq!(row.get::<_, String>(1), "original");
+                }
+            }
+        }
+        db.cleanup().await;
+    });
+}
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL 17 service"]
+fn postgres_integration_cancel_interrupts_pending_lock_before_unlock() {
+    run(async {
+        use std::time::Duration;
+        let db = Database::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let table = source(&dir, "input.csv", "id\n001\n");
+        let target = format!("{}.waiting", db.schema);
+        db.client
+            .batch_execute(&format!(
+                "CREATE TABLE {target}(id text); INSERT INTO {target} VALUES ('keep')"
+            ))
+            .await
+            .unwrap();
+        db.client
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {target} IN ACCESS EXCLUSIVE MODE"
+            ))
+            .await
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let import = import_database(
+            vec![table],
+            MergeOptions::default(),
+            db.request("waiting", "binary", "truncate"),
+            db.profile.clone(),
+            Some(db.password.clone()),
+            cancel.clone(),
+            &|_, _, _| {},
+        );
+        let observe = async {
+            loop {
+                let blocked:bool=db.client.query_one("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND relation=$1::text::regclass)",&[&target]).await.unwrap().get(0);
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let (result, ()) = tokio::time::timeout(
+            Duration::from_secs(6),
+            futures_util::future::join(import, observe),
+        )
+        .await
+        .expect("cancel must complete while lock is held");
+        assert!(result.unwrap().is_none());
+        db.client.batch_execute("ROLLBACK").await.unwrap();
+        let row = db
+            .client
+            .query_one(&format!("SELECT id FROM {target}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "keep");
+        db.cleanup().await;
     });
 }

@@ -172,11 +172,13 @@ impl OutputView {
     }
 
     pub fn reset_workspace(&mut self, default_path: Option<PathBuf>) {
+        *self = Self {
+            profiles: std::mem::take(&mut self.profiles),
+            profiles_loaded: self.profiles_loaded,
+            profiles_path: std::mem::take(&mut self.profiles_path),
+            ..Default::default()
+        };
         self.set_path(default_path);
-        self.show_checks = false;
-        self.pending_report = None;
-        self.clear_preview();
-        self.overwrite_path = None;
     }
 
     pub fn database_ready(&self) -> bool {
@@ -218,7 +220,11 @@ impl OutputView {
         session_password: Option<String>,
     ) {
         self.database_password = session_password.unwrap_or_else(|| {
-            if !selected.is_empty() && selected == self.profile_name {
+            if !selected.is_empty()
+                && selected == self.profile_name
+                && self.profiles.contains_key(&selected)
+                && self.profiles.get(&selected) == profiles.profiles.get(&selected)
+            {
                 std::mem::take(&mut self.database_password)
             } else {
                 String::new()
@@ -674,6 +680,7 @@ impl SheetForge {
                 .title("覆盖 Excel 文件？")
                 .children(|ui| {
                     ui.text(path.display()).w_fill();
+                    ui.text("没有数据行时会保留原文件。").muted();
                     ui.row().w_fill().justify_end().gap(8).children(|ui| {
                         if ui.button("取消").outline().clicked() {
                             ui.close_dialog("replace-xlsx");
@@ -712,7 +719,7 @@ impl SheetForge {
                 ))
                 .w_fill();
                 ui.text(format_args!(
-                    "{}.{} 中的原数据将被移除。",
+                    "{}.{} 中的原数据将被移除。若没有可导入的数据行，操作会回滚。",
                     request.schema, request.table
                 ))
                 .w_fill();
@@ -815,9 +822,9 @@ impl SheetForge {
                         });
                     });
                     ui.row().w_fill().gap(14).children(|ui| {
-                        ui.checkbox(&mut view.empty_as_null, "空值写入 NULL");
+                        ui.checkbox(&mut view.empty_as_null, "空值写入 NULL").tooltip("关闭后保留 CSV 空字符串。缺少的列始终写入 NULL。");
                         ui.checkbox(&mut view.fast_mode, "快速模式")
-                            .tooltip("新建或清空表时尝试 COPY FREEZE，并使用异步提交");
+                            .tooltip("启用异步提交，意外停机时可能丢失最近提交。新建或重建表时自动使用 COPY FREEZE，与此开关无关。");
                     });
                     ui.row().w_fill().justify_end().children(|ui| {
                         if ui.button("完成").primary().clicked() {
@@ -881,6 +888,7 @@ impl SheetForge {
                         {
                             editor.overwrite_confirm = false;
                         }
+                        let previous_profile = editor.profile.clone();
                         ui.text("主机 / 端口").text_sm().muted();
                         ui.row().w_fill().gap(8).children(|ui| {
                             ui.text_input(&mut editor.profile.host)
@@ -910,6 +918,10 @@ impl SheetForge {
                             .changed()
                         {
                             editor.profile.sslmode = ssl.into();
+                        }
+                        if editor.profile != previous_profile {
+                            editor.password.clear();
+                            editor.wal_confirm = false;
                         }
                         ui.text_input(&mut editor.password)
                             .placeholder("密码（留空使用系统凭据）")
@@ -1008,7 +1020,10 @@ impl SheetForge {
                     .map(Completed::Status)
             });
         } else if test {
-            let name = (!view.editor.selected.is_empty()).then(|| view.editor.selected.clone());
+            let name = view
+                .editor
+                .saved_target(&view.profiles)
+                .then(|| view.editor.selected.clone());
             let profile = view.editor.profile.clone();
             let password = optional_password(&view.editor.password);
             self.start(ui, "正在连接 PostgreSQL…", move |_| {
@@ -1103,6 +1118,38 @@ fn issue_level(level: IssueLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_identity_and_workspace_boundaries_clear_transient_credentials() {
+        let mut view = OutputView {
+            postgres: true,
+            table: "target".into(),
+            strategy: "append",
+            ..Default::default()
+        };
+        let make = |host: &str| DatabaseProfilesDto {
+            profiles: BTreeMap::from([(
+                "A".into(),
+                ConnectionProfile {
+                    host: host.into(),
+                    ..Default::default()
+                },
+            )]),
+            config_path: "".into(),
+        };
+        view.profiles_updated(make("first.invalid"), "A".into(), Some("dummy".into()));
+        view.profiles_updated(make("first.invalid"), "A".into(), None);
+        assert_eq!(view.database_password, "dummy");
+        view.profiles_updated(make("second.invalid"), "A".into(), None);
+        let Destination::Postgres { request, .. } = view.request().unwrap() else {
+            panic!()
+        };
+        assert!(request.password.is_none());
+        view.reset_workspace(None);
+        assert!(!view.database_ready() && !view.postgres);
+        assert_eq!(view.strategy, "abort");
+        assert!(view.profiles.contains_key("A"));
+    }
 
     #[test]
     fn wal_confirmation_tracks_only_the_selected_saved_server() {

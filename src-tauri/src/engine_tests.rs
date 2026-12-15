@@ -115,25 +115,6 @@ fn same_table_target_collision_is_rejected_before_reading_or_writing() {
 }
 
 #[test]
-#[cfg(feature = "legacy-ui")]
-fn source_preview_command_reads_on_the_background_runtime() {
-    let dir = tempfile::tempdir().unwrap();
-    let table = scan_csv(&dir, "预览.csv", "姓名,金额\n张三,100\n李四,200\n");
-    let preview =
-        tauri::async_runtime::block_on(crate::commands::preview_source(table.clone(), 1, None))
-            .unwrap();
-    assert_eq!(preview.headers, ["姓名", "金额"]);
-    assert_eq!(preview.rows, [vec!["张三", "100"]]);
-    let missing = SourceTable {
-        path: dir.path().join("不存在.csv"),
-        ..table
-    };
-    assert!(
-        tauri::async_runtime::block_on(crate::commands::preview_source(missing, 1, None)).is_err()
-    );
-}
-
-#[test]
 fn same_named_fields_can_be_split_by_source() {
     let dir = tempfile::tempdir().unwrap();
     let mut people = scan_csv(&dir, "人员.csv", "名称,单位\n张三, 公司甲 \n");
@@ -1204,9 +1185,9 @@ fn queued_export_discards_written_batches_on_a_late_input_error() {
 }
 
 #[test]
-fn identity_mapping_keeps_missing_cells_and_ignores_extra_fields() {
+fn identity_mapping_preserves_empty_and_missing_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let table = scan_csv(&dir, "ragged.csv", "id,note\n001,\n002\n003,ok,ignored\n");
+    let table = scan_csv(&dir, "ragged.csv", "id,note\n001,\n002\n003,ok,\n");
     let mut rows = Vec::new();
     crate::merge::stream_merged_rows(
         &[table],
@@ -1224,7 +1205,7 @@ fn identity_mapping_keeps_missing_cells_and_ignores_extra_fields() {
     assert_eq!(
         rows,
         [
-            [Some("001".into()), None],
+            [Some("001".into()), Some(String::new())],
             [Some("002".into()), None],
             [Some("003".into()), Some("ok".into())],
         ]
@@ -1257,7 +1238,8 @@ fn scanned_xlsx_reuses_raw_rows_and_applies_current_rules() {
     };
     let serialized = serde_json::to_string(&table).unwrap();
     assert!(!serialized.contains("scanned_rows"));
-    let uncached: SourceTable = serde_json::from_str(&serialized).unwrap();
+    let uncached: SourceTable =
+        crate::scan::refresh_saved_table(&serde_json::from_str(&serialized).unwrap()).unwrap();
     assert!(uncached.scanned_rows.is_none());
     let cached_rows = merge_and_read_cells(vec![table.clone()], options.clone());
     assert_eq!(cached_rows, merge_and_read_cells(vec![uncached], options));
@@ -1278,7 +1260,11 @@ fn changed_or_deleted_workbook_cannot_replay_old_data() {
     let table = scan_file(&path).unwrap().0.remove(0);
     make_workbook(&dir, "replace.xlsx", &[&["id"], &["new value"], &["more"]]);
     assert!(crate::scan::ScannedRows::get(&table).is_none());
-    let rows = merge_and_read(vec![table.clone()], MergeOptions::default());
+    assert!(crate::scan::check_version(&table).is_err());
+    let rows = merge_and_read(
+        vec![crate::scan::refresh_saved_table(&table).unwrap()],
+        MergeOptions::default(),
+    );
     assert_eq!(rows[1], ["new value"]);
     assert_eq!(rows.len(), 3);
     std::fs::remove_file(&path).unwrap();
@@ -1292,7 +1278,6 @@ fn changed_or_deleted_workbook_cannot_replay_old_data() {
     .is_err());
 }
 
-#[cfg(feature = "cpui-ui")]
 #[test]
 fn changed_header_reuses_sheet_bounds_and_skips_new_header_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -1383,4 +1368,178 @@ fn unsupported_elapsed_time_falls_back_for_entire_workbook() {
         crate::scan::MergeBook::open(&path, [table.sheet_name.as_str()].into_iter()).unwrap();
     assert!(matches!(book, crate::scan::MergeBook::Classic(_)));
     assert_eq!(table.estimated_rows, 1);
+}
+
+#[test]
+fn changed_inputs_are_blocked_before_and_after_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = MergeOptions::default();
+    let output = dir.path().join("keep.xlsx");
+    std::fs::write(&output, b"keep").unwrap();
+    for xlsx in [false, true] {
+        let table = if xlsx {
+            let path = make_workbook(&dir, "source.xlsx", &[&["id", "amount"], &["001", "500"]]);
+            scan_file(&path).unwrap().0.remove(0)
+        } else {
+            scan_csv(&dir, "source.csv", "id,amount\n001,500\n")
+        };
+        let tables = std::slice::from_ref(&table);
+        let errors = |db| {
+            preflight_for_destination(tables, &options, db)
+                .iter()
+                .any(|i| i.level == crate::inspect::IssueLevel::Error)
+        };
+        assert!(!errors(false));
+        if xlsx {
+            make_workbook(&dir, "source.xlsx", &[&["amount", "id"], &["500", "001"]]);
+        } else {
+            std::fs::write(&table.path, "amount,id\n500,001\n").unwrap();
+        }
+        assert!(errors(true) && errors(false));
+        assert!(preview_merged(tables, &options, 5).is_err());
+        assert!(merge_tables(
+            tables,
+            &options,
+            &output,
+            &|_, _, _| {},
+            &AtomicBool::new(false)
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"keep");
+        let refreshed = crate::scan::refresh_saved_table(&table).unwrap();
+        let preview = preview_merged(&[refreshed], &options, 5).unwrap();
+        let id = preview.headers.iter().position(|v| v == "id").unwrap();
+        assert_eq!(preview.groups[0].rows[0][id], "001");
+    }
+}
+
+#[test]
+fn repeated_header_names_and_late_csv_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = scan_csv(
+        &dir,
+        "dup.csv",
+        "姓名,电话,电话\n张三,住宅,手机\n李四,办公,家庭\n",
+    );
+    assert_eq!(table.header_row, 1);
+    assert_eq!(table.headers, ["姓名", "电话", "电话_2"]);
+    assert_eq!(
+        merge_and_read(vec![table], MergeOptions::default())[1][0],
+        "张三"
+    );
+    let source = format!("id,note\n{}10001,Bob,extra\n", "001,Alice\n".repeat(10_000));
+    let table = scan_csv(&dir, "late.csv", &source);
+    let output = dir.path().join("out.xlsx");
+    let err = merge_tables(
+        &[table],
+        &MergeOptions::default(),
+        &output,
+        &|_, _, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("10002"));
+    assert!(!output.exists());
+}
+
+#[test]
+fn markup_sheet_collisions_and_implicit_merged_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("compat.xls");
+    std::fs::write(&file,"<html><table id='Sheet2'><tr><td>name</td></tr><tr><td>Alice</td></tr></table><table><tr><td>name</td></tr><tr><td>Bob</td></tr></table></html>").unwrap();
+    let (tables, _) = scan_file(&file).unwrap();
+    assert_ne!(tables[0].sheet_name, tables[1].sheet_name);
+    let rows = merge_and_read(tables, MergeOptions::default());
+    assert_eq!(rows[1], ["Alice"]);
+    assert_eq!(rows[2], ["Bob"]);
+    std::fs::write(&file,r#"<?xml version="1.0"?><Workbook xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="Orders"><Table><Row><Cell><Data>dept</Data></Cell><Cell><Data>name</Data></Cell></Row><Row><Cell ss:MergeDown="2"><Data>IT</Data></Cell><Cell><Data>Alice</Data></Cell></Row><Row><Cell><Data>Bob</Data></Cell></Row><Row><Cell ss:Index="2"><Data>Ann</Data></Cell></Row></Table></Worksheet></Workbook>"#).unwrap();
+    let rows = merge_and_read(scan_file(&file).unwrap().0, MergeOptions::default());
+    assert_eq!(rows[2], ["", "Bob"]);
+    assert_eq!(rows[3], ["", "Ann"]);
+}
+
+#[test]
+fn filtering_matches_any_field_and_skips_empty_projections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut table = scan_csv(&dir, "names.csv", "id,name\n001,Alice\n002,Bob\n003,\n");
+    for (exclude, expected) in [(false, "Alice"), (true, "Bob")] {
+        let opts = MergeOptions {
+            filter_text: "aLIce".into(),
+            filter_exclude: exclude,
+            ..Default::default()
+        };
+        let preview = preview_merged(std::slice::from_ref(&table), &opts, 5).unwrap();
+        let rows = merge_and_read(vec![table.clone()], opts);
+        assert_eq!(rows[1][1], expected);
+        assert_eq!(&rows[1..], &preview.groups[0].rows);
+        assert_eq!(rows.len(), if exclude { 3 } else { 2 });
+    }
+    table.mappings[0].enabled = false;
+    let opts = MergeOptions {
+        include_source_file: true,
+        ..Default::default()
+    };
+    let preview = preview_merged(std::slice::from_ref(&table), &opts, 5).unwrap();
+    assert_eq!(preview.groups[0].rows.len(), 2);
+    let output = dir.path().join("names.xlsx");
+    let summary = merge_tables(
+        &[table],
+        &opts,
+        &output,
+        &|_, _, _| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(summary.rows, 2);
+}
+
+#[test]
+fn metadata_does_not_rescue_empty_intersection() {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = [
+        scan_csv(&dir, "a.csv", "id\n001\n"),
+        scan_csv(&dir, "b.csv", "amount\n500\n"),
+    ];
+    let opts = MergeOptions {
+        mode: MergeMode::Intersection,
+        include_source_file: true,
+        include_source_sheet: true,
+        ..Default::default()
+    };
+    for db in [false, true] {
+        assert!(preflight_for_destination(&tables, &opts, db)
+            .iter()
+            .any(|i| i.level == crate::inspect::IssueLevel::Error));
+    }
+}
+
+#[test]
+fn missing_directory_reports_a_discovery_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (paths, errors) = crate::scan::collect_folder(&dir.path().join("does-not-exist"));
+    assert!(paths.is_empty());
+    assert_eq!(errors.len(), 1);
+}
+
+#[test]
+fn multiple_sheets_count_input_bytes_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two.xlsx");
+    let mut workbook = Workbook::new();
+    for sheet in ["one", "two"] {
+        let ws = workbook.add_worksheet();
+        ws.set_name(sheet).unwrap();
+        ws.write_string(0, 0, "id").unwrap();
+        ws.write_string(1, 0, "001").unwrap();
+    }
+    workbook.save(&path).unwrap();
+    let (mut tables, _) = scan_file(&path).unwrap();
+    assert_eq!(tables.len(), 2);
+    // Repeat selections to make double counting visible at one decimal place.
+    tables = tables.iter().cycle().take(64).cloned().collect();
+    let issues = preflight_for_destination(&tables, &MergeOptions::default(), true);
+    let size = issues.iter().find(|i| i.title == "输入文件规模").unwrap();
+    let mb = path.metadata().unwrap().len() as f64 / 1_048_576.0;
+    assert!(size.detail.contains(&format!("{mb:.1} MB")));
 }

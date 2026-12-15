@@ -1,6 +1,6 @@
 use super::{AppError, Result};
 
-const SERVICE: &str = "pg-table-importer";
+const SERVICE: &str = "sheetforge-postgres-v2";
 
 fn entry(profile_name: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, profile_name)
@@ -21,7 +21,6 @@ pub fn get(profile_name: &str) -> Option<String> {
                 .map_err(|error| AppError::Config(error.to_string()))
         })
         .ok()
-        .or_else(|| std::env::var("PGPASSWORD").ok())
 }
 
 pub fn delete(profile_name: &str) -> Result<()> {

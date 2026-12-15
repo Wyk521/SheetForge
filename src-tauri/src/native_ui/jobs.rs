@@ -215,7 +215,7 @@ pub(super) enum Output {
 pub(super) enum Completed {
     Scan(Vec<SourceTable>, Vec<String>, Option<PathBuf>),
     Reload(TablesReloadedDto),
-    Source(PreviewTable),
+    Source(PreviewTable, Option<Box<SourceTable>>),
     Preview(MergedPreview),
     Check(Vec<CheckIssue>, Option<Destination>),
     Output(Output),
@@ -242,21 +242,24 @@ pub(super) fn read_sources(paths: Vec<PathBuf>, worker: &Worker) -> Result<Compl
             }
         })
         .map(Path::to_path_buf);
-    let mut paths: Vec<_> = paths
-        .into_iter()
-        .flat_map(|path| {
-            if path.is_dir() {
-                scan::collect_folder(&path)
-            } else if scan::supported_file(&path) {
-                vec![path]
-            } else {
-                Vec::new()
-            }
-        })
-        .collect();
+    let mut warnings = Vec::new();
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            let (found, errors) = scan::collect_folder(&path);
+            files.extend(found);
+            warnings.extend(errors);
+        } else if scan::supported_file(&path) {
+            files.push(path);
+        }
+    }
+    let mut paths = files;
     paths.sort();
     paths.dedup();
     if paths.is_empty() {
+        if !warnings.is_empty() {
+            bail!("{}", warnings.join("\n"));
+        }
         bail!("没有找到支持的表格文件");
     }
     let result = scan::scan_paths(paths, |progress| {
@@ -274,7 +277,8 @@ pub(super) fn read_sources(paths: Vec<PathBuf>, worker: &Worker) -> Result<Compl
         config::remember(&mut settings.recent_folders, path.display().to_string());
         let _ = config::save_settings(&settings);
     }
-    Ok(Completed::Scan(result.tables, result.warnings, recent))
+    warnings.extend(result.warnings);
+    Ok(Completed::Scan(result.tables, warnings, recent))
 }
 
 pub(super) fn source_preview(table: SourceTable, refresh: bool) -> Result<Completed> {
@@ -284,7 +288,12 @@ pub(super) fn source_preview(table: SourceTable, refresh: bool) -> Result<Comple
         }
         inspect::invalidate_source_preview(&table.path);
     }
-    Ok(Completed::Source(inspect::preview_source(&table, 30)?))
+    let refreshed = refresh
+        .then(|| scan::refresh_saved_table(&table))
+        .transpose()?
+        .map(Box::new);
+    let preview = inspect::preview_source(refreshed.as_deref().unwrap_or(&table), 30)?;
+    Ok(Completed::Source(preview, refreshed))
 }
 
 pub(super) fn save_scheme(
@@ -387,7 +396,13 @@ fn write_excel(
     if summary.is_none() || cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
+    for table in tables.iter().filter(|t| t.enabled) {
+        scan::check_version(table)?;
+    }
     if overwrite {
+        if summary.is_some_and(|s| s.rows == 0) {
+            bail!("没有可输出的数据行，已保留原文件。若需要仅含表头的文件，请另存到新路径。");
+        }
         temporary
             .persist(path)
             .map_err(|error| error.error)

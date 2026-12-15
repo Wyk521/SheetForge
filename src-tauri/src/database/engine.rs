@@ -13,6 +13,7 @@ use crate::pg_import::{
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use futures_util::SinkExt;
+use std::time::Duration;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -82,6 +83,32 @@ pub(super) fn parse_persistence(value: &str) -> Result<TablePersistence> {
     }
 }
 
+struct QueryGuard<'a> {
+    token: tokio_postgres::CancelToken,
+    profile: &'a ConnectionProfile,
+    cancel: &'a AtomicBool,
+}
+impl QueryGuard<'_> {
+    async fn wait<F: std::future::Future>(&self, operation: F) -> Option<F::Output> {
+        let mut operation = std::pin::pin!(operation);
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    connection::cancel(&self.token, self.profile),
+                )
+                .await;
+                return None;
+            }
+            if let Ok(result) =
+                tokio::time::timeout(Duration::from_millis(100), &mut operation).await
+            {
+                return Some(result);
+            }
+        }
+    }
+}
+
 pub(super) async fn import_database(
     tables: Vec<SourceTable>,
     options: MergeOptions,
@@ -103,6 +130,14 @@ pub(super) async fn import_database(
         ));
     }
 
+    let revisions = tables
+        .iter()
+        .filter(|t| t.enabled)
+        .map(|t| {
+            crate::scan::check_version(t)?;
+            Ok::<_, anyhow::Error>((t.path.clone(), t.scanned_version.clone()))
+        })
+        .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let copy_format = CopyFormat::parse(&request.copy_format)?;
     let table_persistence = parse_persistence(&request.table_persistence)?;
     let target = TargetTable {
@@ -122,18 +157,36 @@ pub(super) async fn import_database(
     }
 
     let identifiers = map_identifiers(&plan.headers);
+    let guard = QueryGuard {
+        token: client.cancel_token(),
+        profile: &profile,
+        cancel: &cancel,
+    };
     let transaction = client.transaction().await?;
+    transaction
+        .batch_execute("SET LOCAL lock_timeout = '30s'")
+        .await?;
     if request.fast_mode {
         transaction
             .execute("SET LOCAL synchronous_commit = off", &[])
             .await?;
     }
-    let copy_freeze = prepare_table(&transaction, &target, &identifiers, table_persistence)
+    let Some(prepared) = guard
+        .wait(prepare_table(
+            &transaction,
+            &target,
+            &identifiers,
+            table_persistence,
+        ))
         .await
-        .map_err(|error| anyhow!(error.to_string()))?;
-    let actual_persistence = current_persistence(&transaction, &target)
-        .await
-        .map_err(|error| anyhow!(error.to_string()))?;
+    else {
+        return Ok(None);
+    };
+    let copy_freeze = prepared.map_err(|error| anyhow!(error.to_string()))?;
+    let Some(persistence) = guard.wait(current_persistence(&transaction, &target)).await else {
+        return Ok(None);
+    };
+    let actual_persistence = persistence.map_err(|error| anyhow!(error.to_string()))?;
 
     let columns = identifiers
         .iter()
@@ -146,7 +199,10 @@ pub(super) async fn import_database(
         target.quoted(),
         copy_format.sql_name()
     );
-    let mut sink = Box::pin(transaction.copy_in(&sql).await?);
+    let Some(copy) = guard.wait(transaction.copy_in(&sql)).await else {
+        return Ok(None);
+    };
+    let mut sink = Box::pin(copy?);
     let estimated_rows = tables
         .iter()
         .filter(|table| table.enabled)
@@ -175,7 +231,12 @@ pub(super) async fn import_database(
             return Ok(None);
         }
         rows = batch.rows;
-        if let Err(error) = sink.as_mut().send(batch.payload).await {
+        let Some(sent) = guard.wait(sink.as_mut().send(batch.payload)).await else {
+            drop(batch_receiver);
+            let _ = producer.await;
+            return Ok(None);
+        };
+        if let Err(error) = sent {
             drop(batch_receiver);
             let _ = producer.await;
             return Err(error.into());
@@ -204,7 +265,10 @@ pub(super) async fn import_database(
             "行流计数不一致：处理端 {produced_rows} 行，数据库端 {rows} 行"
         ));
     }
-    let server_rows = sink.as_mut().finish().await?;
+    let Some(finished) = guard.wait(sink.as_mut().finish()).await else {
+        return Ok(None);
+    };
+    let server_rows = finished?;
     if server_rows != rows {
         return Err(anyhow!(
             "PostgreSQL COPY 确认行数异常：客户端发送 {rows} 行，服务器确认 {server_rows} 行"
@@ -213,6 +277,15 @@ pub(super) async fn import_database(
     if cancel.load(Ordering::Relaxed) {
         transaction.rollback().await?;
         return Ok(None);
+    }
+    if rows == 0 && matches!(target.if_exists, IfExists::Truncate | IfExists::Replace) {
+        transaction.rollback().await?;
+        return Err(anyhow!("没有可导入的数据行，已回滚清空或重建操作"));
+    }
+    for (path, expected) in revisions {
+        if Some(crate::scan::version(&path)?) != expected {
+            return Err(anyhow!("{} 在导入期间已变化，已中止提交", path.display()));
+        }
     }
     transaction.commit().await?;
 

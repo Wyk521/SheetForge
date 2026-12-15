@@ -11,7 +11,7 @@
 - `SheetForge.exe`：单文件便携版，双击直接运行，无需安装。
 - `SHA256SUMS.txt`：可执行文件的 SHA-256 校验值。
 
-应用启动时会在后台静默检查更新镜像（也可在「关于 → 检查更新」手动触发），发现新版本后支持在应用内流式下载、校验 SHA-256 并自动替换重启；若新版本启动失败会自动回滚旧版本。
+默认启动时会在后台静默检查更新镜像（也可在「关于 → 检查更新」手动触发），发现新版本后支持在应用内流式下载、校验 SHA-256 并自动替换重启；若新版本启动失败会自动回滚旧版本。
 
 ## 核心功能
 
@@ -29,7 +29,7 @@
 - **展开单表细调与拆出改名**：点击行首箭头或「来源张数」按钮即可原地展开该字段对应的每张来源表，支持单列独立开关、单列单独改名、勾选多张表「拆出并改名」以及一键预览源表。
 - **同表重名冲突一键互换**：当某张表的两列内容写反（例如 `A`、`B` 两列内容相反）需要直接改名对调时，系统自动识别同表冲突并弹窗提供 **「直接互换目标名」**（单表或批量）与 **「改为新名称并排除原列」**，无需手动借助临时列名中转。
 - 支持一键「全部保留」（自动跳过同表冲突列）、「全部排除」与「重置顺序」。
-- 支持附加「来源文件」「来源工作表」追溯列、按指定字段包含/排除行筛选、整行精确去重（大表超过内存预算时自动切换本机临时索引，任务结束或取消后自动清理）。
+- 支持附加「来源文件」「来源工作表」追溯列、按指定字段或不限字段进行包含/排除筛选、整行精确去重（大表超过内存预算时自动切换本机临时索引，任务结束或取消后自动清理）。
 - 支持保存和打开 JSON 合并方案（与既有版本方案格式兼容）。
 
 ### 3. 预览、检查与输出（`03 输出预览` + 常驻底栏）
@@ -57,10 +57,15 @@
 - 手动模式中，若同一张表有多个启用列指向同一目标列，会拦截提示并提供互换或排除选项；底层读取若遇到同目标列，取该行第一个非空值。
 - Excel 公式读取工作簿中保存的计算结果，不复制原公式；输出只包含单元格值，不复制样式、图片、图表、批注或宏。
 - CSV 自动识别逗号、Tab、分号、竖线分隔符，兼容引号多行字段、UTF-8 与常见 GBK 中文文件；大文件采用采样估算行数，避免合并前重复扫描。
+- 预检会抽查每个 CSV 的前 10,000 条数据。导出和导入时逐条检查，若表头之外出现非空值，程序会报告记录位置并中止写入。
+- 修改源文件后请刷新源预览或重新添加文件，核对表头及映射。文件在处理期间发生变化时会中止输出。
+- “不限字段”会在所有输出列中查找关键词。任意列匹配即可保留该行，排除模式会移除任意列匹配的行。
+- 来源信息不能单独构成输出。映射后业务列全空的记录会跳过。零行结果可以另存为仅含表头的新文件，覆盖已有文件、清空表或重建表时会保留原数据。
+- 切换方案会重置本次数据库目标。系统凭据按连接名称、主机、端口、数据库、用户名和 SSL 模式区分，升级后请重新输入旧连接的密码并按需保存。
 
 ## 从源码构建与测试
 
-默认使用稳定版 [Rust](https://rustup.rs/) 和 CPUI。要构建包含 [ExcelReader 7.5.4](https://github.com/GabrielMarquezMatte/ExcelReader/tree/169179fc306f18b1f1fece09734022d4eeb1d73b) 的 Windows x64 便携版，构建机还需 .NET 11 SDK、Python 3、curl 和 Visual Studio C++ 桌面开发工具。首次构建会下载并校验固定版本的源码，通过 NativeAOT 生成本机库并嵌入可执行文件。用户端无需安装 .NET 或 Python。
+使用稳定版 [Rust](https://rustup.rs/) 和 CPUI。要构建包含 [ExcelReader 7.5.4](https://github.com/GabrielMarquezMatte/ExcelReader/tree/169179fc306f18b1f1fece09734022d4eeb1d73b) 的 Windows x64 便携版，构建机还需 .NET 11 SDK、Python 3、curl 和 Visual Studio C++ 桌面开发工具。首次构建会下载并校验固定版本的源码，通过 NativeAOT 生成本机库并嵌入可执行文件。用户端无需安装 .NET 或 Python。
 
 第一次使用时，程序将内置库和许可声明释放到用户缓存目录下的 `SheetForge/<库哈希>/`，校验后加载。若本机禁止加载，仍可使用 Calamine 和 rust_xlsxwriter。仅用 Rust 开发可将下面的 `required` 改为 `off`。未设置时优先复用已构建的库，构建条件不足时会提示并使用 Rust 版本。
 
@@ -80,8 +85,9 @@ cargo build --locked --release
 - 真实 PostgreSQL 17 集成测试与性能测试说明见 [测试说明](tests/README.md)。
 - **自动化 CI 与发版**：
   - [ci.yml](.github/workflows/ci.yml)：代码推送到 `main` 或提 PR 时自动运行格式化、Clippy、全量测试与 PostgreSQL 集成测试（仅修改 `*.md`、`docs/` 等文档不会触发构建）。
-  - [release.yml](.github/workflows/release.yml)：推送版本标签（如 `git tag v0.8.0 && git push origin v0.8.0`）或在 GitHub **Actions → Release → Run workflow** 手动触发时，才执行完整打包、生成 `SHA256SUMS.txt` 与构建来源证明，并将 `SheetForge.exe` 直接发布到 GitHub Releases。
-- 如需兼容旧版 Tauri + Vue 界面，仍可通过 `--no-default-features --features legacy-ui` 构建。
+  - [release.yml](.github/workflows/release.yml)：推送与 Cargo 版本一致的新标签或在 GitHub **Actions → Release → Run workflow** 手动触发时，才执行完整打包、生成 `SHA256SUMS.txt` 与构建来源证明，并将 `SheetForge.exe` 直接发布到 GitHub Releases。
+
+每个发布版本只允许发布一次。标签须与 Cargo 版本一致，更新程序请使用新版本号。
 
 ## 项目结构
 
@@ -91,7 +97,7 @@ src-tauri/
   excelreader/              ExcelReader 本机适配库、构建脚本及第三方声明
   src/
     excelreader.rs           本机库加载、逐行读写与错误处理
-    main.rs                  应用入口（默认启动 CPUI 原生界面）
+    main.rs                  CPUI 原生界面入口
     native_ui/
       mod.rs                 主壳层、三步顶栏、常驻输出底栏、自动更新弹窗与快捷键
       sources.rs             01 数据源：工作簿分组、表头行内编辑、源表预览
@@ -110,7 +116,6 @@ src-tauri/
     updater.rs               便携版自动更新：镜像清单校验、下载、热替换与失败回滚
     config.rs                本地配置、JSON 方案读写与日志记录
 deploy/nb/                   更新镜像同步脚本、systemd 定时器与 Nginx 配置
-src/                         遗留 Vue 3 前端（仅在 legacy-ui 特性下使用）
 ```
 
 ## 隐私与安全

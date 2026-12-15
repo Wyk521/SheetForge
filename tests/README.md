@@ -2,18 +2,16 @@
 
 ## 常规检查
 
-Node.js 22、稳定版 Rust；在项目根目录运行：
+在仓库根目录使用稳定版 Rust、Python 3.12+ 和 cargo-audit。数据库测试需要 Docker。
 
 ```sh
-npm ci
-npm run validate -- --postgres --output /tmp/sheetforge-validation
-# 追加新旧版本性能对照及千万行压力验证：
-npm run validate -- --postgres --performance --large --output /tmp/sheetforge-full-validation
+python3 scripts/validate.py --postgres --output /tmp/sheetforge-validation
+python3 scripts/validate.py --postgres --performance --large --output /tmp/sheetforge-full-validation
 ```
 
-一个入口依次执行格式、Clippy、Rust、审计、前端测试与构建；失败会打印日志尾部，完整日志与 JSON 汇总保留在输出目录。PostgreSQL 使用自动创建并清理的专用临时容器。性能矩阵、输入规模和浏览器批量页面见 [批量验证说明](../scripts/performance/README.md)。
+验证入口依次执行格式检查、Clippy、Rust 测试和依赖审计。失败时打印日志尾部，完整日志与 JSON 汇总保留在输出目录。PostgreSQL 使用临时容器。性能矩阵和输入规模见[批量验证说明](../scripts/performance/README.md)。
 
-`npm test` 先类型检查源码与测试，再执行 `node:test` 界面结构检查和 Vitest 状态/异步行为测试。测试不要求打开桌面窗口。真实文件用例扫描、合并并读回 XLSX，逐格验证输出值及类型；预览按来源抽样，不能把样本行数等同于最终合并行数。
+原生界面测试使用 CPUI 离屏窗口。文件用例实际扫描、合并并回读 XLSX。测试还覆盖源文件换列、表头缺失、超宽 CSV、空交集、连接切换、更新下载取消及发布附件与镜像的一致性。
 
 ## 真实 PostgreSQL 17
 

@@ -149,12 +149,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $tag = "${{ github.ref_name }}"
-          } else {
-            $manifest = Get-Content src-tauri\Cargo.toml -Raw
-            if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "无法读取版本号" }
-            $tag = "v$($Matches[1])"
+          $manifest = Get-Content src-tauri\Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "无法读取版本号" }
+          $tag = "v$($Matches[1])"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $tag) {
+            throw "标签与 Cargo 版本不符，预期 $tag"
+          }
+          git fetch --tags --force origin
+          if ($LASTEXITCODE -ne 0) { throw "无法核对远端标签" }
+          git show-ref --verify --quiet "refs/tags/$tag"
+          if ($LASTEXITCODE -eq 0 -and (git rev-list -n 1 $tag) -ne $env:GITHUB_SHA) {
+            throw "已有标签指向其他提交，请递增版本号"
           }
           $assets = @("dist\SheetForge.exe", "dist\SHA256SUMS.txt")
           gh release view $tag --repo "${{ github.repository }}" *> $null
@@ -166,5 +171,5 @@ jobs:
             }
             gh release create $tag $assets --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "表格合并 $tag" @notes
           } else {
-            gh release upload $tag $assets --repo "${{ github.repository }}" --clobber
+            throw "版本 $tag 已发布。为保证镜像和缓存一致，请递增版本号。"
           }

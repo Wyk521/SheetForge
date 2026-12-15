@@ -16,6 +16,7 @@ pub struct MergeScheme {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub output_directory: String,
     pub recent_folders: Vec<String>,
@@ -142,6 +143,7 @@ mod tests {
             format_version: 1,
             name: "测试方案".to_owned(),
             tables: vec![SourceTable {
+                scanned_version: None,
                 scanned_rows: None,
                 path: PathBuf::from("a.csv"),
                 sheet_name: "CSV".to_owned(),

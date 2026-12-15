@@ -1,4 +1,4 @@
-//! Compatibility entry and source reload coordination. Parsers are independent of Tauri.
+//! Source discovery and reload coordination.
 mod cached_rows;
 pub(crate) use cached_rows::ScannedRows;
 mod csv;
@@ -13,11 +13,14 @@ pub(crate) use workbook::scanned_natively;
 
 use self::csv::{csv_encoding_suspicious, scan_csv, scan_csv_auto};
 // Keep the original module surface for callers while implementations live in domains.
+#[cfg(test)]
 pub(crate) use self::csv::csv_encoding;
+pub(crate) use self::csv::open_csv_data;
 #[allow(unused_imports)]
 pub use self::csv::{
     decode_csv_field, decode_csv_field_with_quality, detect_delimiter, for_each_csv_row,
 };
+use crate::file_cache::FileVersion;
 use crate::model::{header_key, SourceKind, SourceTable};
 use anyhow::Result;
 pub use discovery::{collect_folder, supported_file};
@@ -28,15 +31,8 @@ pub(crate) use markup::read_markup_workbook;
 #[allow(unused_imports)]
 pub(crate) use markup::MarkupSheet;
 use std::{collections::HashSet, path::Path};
-#[cfg(feature = "cpui-ui")]
 pub(crate) use tasks::reload_tables;
-#[cfg(any(test, feature = "cpui-ui"))]
 pub(crate) use tasks::scan_paths;
-#[cfg(feature = "legacy-ui")]
-pub use tasks::{spawn_group_reload, spawn_scan, spawn_table_reload};
-#[cfg(feature = "legacy-ui")]
-#[allow(unused_imports)]
-pub use tasks::{ScanFailedDto, TableReloadFailedDto};
 #[allow(unused_imports)]
 pub use tasks::{ScanFinishedDto, ScanProgressDto, TableReloadedDto, TablesReloadedDto};
 #[cfg(test)]
@@ -51,7 +47,35 @@ pub(crate) fn invalidate_cached_source(path: &Path) {
     csv::clear_encoding(path);
     workbook::clear_bounds(path);
 }
+
+pub(crate) fn version(path: &Path) -> Result<FileVersion> {
+    FileVersion::read(path).ok_or_else(|| anyhow::anyhow!("无法读取源文件状态：{}", path.display()))
+}
+
+pub(crate) fn check_version(table: &SourceTable) -> Result<()> {
+    let current = version(&table.path)?;
+    if table.scanned_version.as_ref() != Some(&current) {
+        anyhow::bail!(
+            "{}：源文件已变化，请重新扫描并核对表头",
+            table.display_name()
+        );
+    }
+    Ok(())
+}
+
 pub fn scan_file(path: &Path) -> Result<(Vec<SourceTable>, Vec<String>)> {
+    let before = version(path)?;
+    let (mut tables, warnings) = scan_file_inner(path)?;
+    if before != version(path)? {
+        anyhow::bail!("扫描期间文件已修改，请重新扫描");
+    }
+    for table in &mut tables {
+        table.scanned_version = Some(before.clone());
+    }
+    Ok((tables, warnings))
+}
+
+fn scan_file_inner(path: &Path) -> Result<(Vec<SourceTable>, Vec<String>)> {
     match path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -85,8 +109,7 @@ pub fn scan_file(path: &Path) -> Result<(Vec<SourceTable>, Vec<String>)> {
     }
 }
 
-/// 抽样检查 CSV 前若干条记录的解码质量，出现替换字符（U+FFFD）视为可疑编码。
-fn preserve_mappings(old: &SourceTable, new: &mut SourceTable) {
+pub(crate) fn preserve_mappings(old: &SourceTable, new: &mut SourceTable) {
     for mapping in &mut new.mappings {
         if let Some(previous) = old
             .mappings
@@ -103,6 +126,7 @@ fn preserve_mappings(old: &SourceTable, new: &mut SourceTable) {
 }
 
 pub fn refresh_saved_table(old: &SourceTable) -> Result<SourceTable> {
+    let before = version(&old.path)?;
     let mut current = match old.kind {
         SourceKind::Csv { delimiter } => scan_csv(
             &old.path,
@@ -119,6 +143,8 @@ pub fn refresh_saved_table(old: &SourceTable) -> Result<SourceTable> {
             old.suggested_header_row,
         )?,
     };
+    current.scanned_version = Some(before);
+    check_version(&current)?;
     let saved = old
         .headers
         .iter()
@@ -188,16 +214,10 @@ mod tests {
         let table = tables.into_iter().next().unwrap();
         let mut values = Vec::new();
         if let SourceKind::Csv { delimiter } = table.kind {
-            for_each_csv_row(
-                &path,
-                delimiter,
-                table.header_row,
-                table.header_rows,
-                |row| {
-                    values.push(row);
-                    Ok(())
-                },
-            )
+            for_each_csv_row(&table, delimiter, |row| {
+                values.push(row);
+                Ok(())
+            })
             .unwrap();
         }
         assert_eq!(values.len(), 1);

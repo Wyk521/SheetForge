@@ -15,7 +15,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--postgres', action='store_true')
     parser.add_argument('--performance', action='store_true')
-    parser.add_argument('--baseline', default='v0.7.13')
+    parser.add_argument('--baseline', default='v0.8.2')
     parser.add_argument('--large', action='store_true')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
@@ -40,8 +40,6 @@ def main():
     run('clippy', ['cargo','clippy',*manifest,'--locked','--all-targets','--all-features','--','-D','warnings'])
     run('rust', ['cargo','test',*manifest,'--locked','--quiet'])
     run('audit', ['cargo','audit','--file','src-tauri/Cargo.lock'])
-    run('frontend-tests', ['npm','test'])
-    run('frontend-build', ['npm','run','build'])
     if args.postgres:
         container = f'sheetforge-test-{secrets.token_hex(5)}'
         password = secrets.token_urlsafe(24)
@@ -63,11 +61,10 @@ def main():
         finally:
             subprocess.run(['docker','rm','--force',container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if args.performance:
-        run('frontend-performance', [sys.executable, str(repo/'scripts/performance_frontend.py'), str(output/'frontend-performance'), '--baseline', args.baseline])
         command = [sys.executable, str(repo/'scripts/performance_matrix.py'), str(output/'performance'), '--baseline', args.baseline]
         if args.large: command.append('--large')
         run('performance', command)
-        run('performance-report', [sys.executable, str(repo/'scripts/performance_report.py'), str(output/'performance'), '--frontend', str(output/'frontend-performance')])
+        run('performance-report', [sys.executable, str(repo/'scripts/performance_report.py'), str(output/'performance')])
     print(f'Results: {output / "validation.json"}', flush=True)
 
 

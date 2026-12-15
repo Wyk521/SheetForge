@@ -3,8 +3,6 @@ mod engine;
 #[cfg(test)]
 mod integration_tests;
 mod types;
-#[cfg(feature = "legacy-ui")]
-use crate::merge::{is_cancelled, MergeFailedDto, MergeProgressDto};
 use crate::model::{MergeOptions, SourceTable};
 use crate::pg_import::{
     config::{self as pg_config, AppConfig, ConnectionProfile},
@@ -13,8 +11,6 @@ use crate::pg_import::{
 };
 use anyhow::{anyhow, Result};
 use std::sync::{atomic::AtomicBool, Arc};
-#[cfg(feature = "legacy-ui")]
-use tauri::{AppHandle, Emitter};
 pub use types::{DatabaseImportFinishedDto, DatabaseImportRequest, DatabaseProfilesDto};
 fn load_profiles() -> Result<(std::path::PathBuf, AppConfig)> {
     let path = pg_config::default_config_path();
@@ -42,16 +38,23 @@ pub fn save_profile(
     }
     validate_profile(&profile)?;
     let (path, mut config) = load_profiles()?;
-    config.profiles.insert(name.to_owned(), profile);
+    let key = credential_key(name, &profile);
+    let previous = config.profiles.insert(name.to_owned(), profile);
     pg_config::save(&path, &config).map_err(|error| anyhow!(error.to_string()))?;
 
+    if let Some(old) = previous {
+        let old_key = credential_key(name, &old);
+        if old_key != key {
+            let _ = credentials::delete(&old_key);
+        }
+    }
     let password = password.unwrap_or_default();
     let credential_warning = if remember_password && !password.is_empty() {
-        credentials::store(name, &password)
+        credentials::store(&key, &password)
             .err()
             .map(|error| format!("连接已保存，但系统凭据保存失败：{error}"))
     } else if !remember_password {
-        credentials::delete(name)
+        credentials::delete(&key)
             .err()
             .map(|error| format!("连接已保存，但旧的系统凭据未能删除：{error}"))
     } else {
@@ -62,11 +65,11 @@ pub fn save_profile(
 
 pub fn delete_profile(name: String) -> Result<()> {
     let (path, mut config) = load_profiles()?;
-    if config.profiles.remove(&name).is_none() {
+    let Some(profile) = config.profiles.remove(&name) else {
         return Err(anyhow!("连接配置不存在：{name}"));
-    }
+    };
     pg_config::save(&path, &config).map_err(|error| anyhow!(error.to_string()))?;
-    let _ = credentials::delete(&name);
+    let _ = credentials::delete(&credential_key(&name, &profile));
     Ok(())
 }
 
@@ -76,7 +79,7 @@ pub async fn test_connection(
     password: Option<String>,
 ) -> Result<ConnectionInfo> {
     validate_profile(&profile)?;
-    let resolved = resolve_password(profile_name.as_deref(), password);
+    let resolved = resolve_password(profile_name.as_deref(), &profile, password);
     let (_client, info) = connection::connect(&profile, resolved.as_deref())
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
@@ -84,7 +87,6 @@ pub async fn test_connection(
 }
 
 /// Only the explicit, confirmed action in the saved connection editor calls this.
-#[cfg(feature = "cpui-ui")]
 pub async fn set_wal_buffers(
     name: String,
     profile: ConnectionProfile,
@@ -94,7 +96,7 @@ pub async fn set_wal_buffers(
         return Err(anyhow!("连接已变更，请重新选择并确认要修改的服务器"));
     }
     validate_profile(&profile)?;
-    let resolved = resolve_password(Some(&name), password);
+    let resolved = resolve_password(Some(&name), &profile, password);
     let (client, _) = connection::connect(&profile, resolved.as_deref())
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
@@ -102,7 +104,6 @@ pub async fn set_wal_buffers(
     Ok(format!("{}:{} · {message}", profile.host, profile.port))
 }
 
-#[cfg(feature = "cpui-ui")]
 async fn apply_wal_buffers(client: &tokio_postgres::Client) -> Result<&'static str> {
     let current: i64 = client
         .query_one("SELECT pg_size_bytes(current_setting('wal_buffers'))", &[])
@@ -146,68 +147,31 @@ fn validate_profile(profile: &ConnectionProfile) -> Result<()> {
     Ok(())
 }
 
-fn resolve_password(profile_name: Option<&str>, explicit: Option<String>) -> Option<String> {
+fn credential_key(name: &str, profile: &ConnectionProfile) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for value in [
+        name,
+        &profile.host,
+        &profile.database,
+        &profile.user,
+        &profile.sslmode,
+    ] {
+        hash.update((value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.update(profile.port.to_le_bytes());
+    hex::encode(hash.finalize())
+}
+
+fn resolve_password(
+    profile_name: Option<&str>,
+    profile: &ConnectionProfile,
+    explicit: Option<String>,
+) -> Option<String> {
     explicit
         .filter(|password| !password.is_empty())
-        .or_else(|| profile_name.and_then(credentials::get))
-}
-
-#[cfg(feature = "legacy-ui")]
-pub fn spawn_database_import(
-    tables: Vec<SourceTable>,
-    options: MergeOptions,
-    request: DatabaseImportRequest,
-    app: AppHandle,
-    cancel: Arc<AtomicBool>,
-) {
-    tauri::async_runtime::spawn(async move {
-        let emit = |current, total, label| {
-            let _ = app.emit(
-                "merge-progress",
-                MergeProgressDto {
-                    current,
-                    total,
-                    label,
-                },
-            );
-        };
-        match import_database(tables, options, request, cancel, &emit).await {
-            Ok(Some(result)) => {
-                let _ = app.emit("database-import-finished", result);
-            }
-            Ok(None) => {
-                let _ = app.emit("merge-cancelled", ());
-            }
-            Err(error) if is_cancelled(&error) => {
-                let _ = app.emit("merge-cancelled", ());
-            }
-            Err(error) => {
-                let _ = app.emit(
-                    "merge-failed",
-                    MergeFailedDto {
-                        message: format!("{error:#}"),
-                    },
-                );
-            }
-        }
-    });
-}
-
-#[cfg(feature = "legacy-ui")]
-pub(crate) async fn import_database(
-    tables: Vec<SourceTable>,
-    options: MergeOptions,
-    request: DatabaseImportRequest,
-    cancel: Arc<AtomicBool>,
-    emit: &(dyn Fn(u64, u64, String) + Send + Sync),
-) -> Result<Option<DatabaseImportFinishedDto>> {
-    let (_, config) = load_profiles()?;
-    let profile = config
-        .profiles
-        .get(request.profile_name.trim())
-        .cloned()
-        .ok_or_else(|| anyhow!("连接配置不存在：{}", request.profile_name))?;
-    import_database_with_profile(tables, options, request, profile, cancel, emit).await
+        .or_else(|| profile_name.and_then(|name| credentials::get(&credential_key(name, profile))))
 }
 
 pub(crate) async fn import_database_with_profile(
@@ -220,14 +184,20 @@ pub(crate) async fn import_database_with_profile(
 ) -> Result<Option<DatabaseImportFinishedDto>> {
     validate_profile(&profile)?;
 
-    let password = resolve_password(Some(&request.profile_name), request.password.clone());
+    let password = resolve_password(
+        Some(&request.profile_name),
+        &profile,
+        request.password.clone(),
+    );
     if request.remember_password {
         if let Some(password) = request
             .password
             .as_deref()
             .filter(|value| !value.is_empty())
         {
-            if let Err(error) = credentials::store(&request.profile_name, password) {
+            if let Err(error) =
+                credentials::store(&credential_key(&request.profile_name, &profile), password)
+            {
                 crate::config::append_log(&format!("系统凭据保存失败：{error}"));
             }
         }
@@ -241,6 +211,37 @@ mod tests {
     use super::engine::{parse_if_exists, parse_persistence, CopyFormat};
     use super::*;
     use crate::pg_import::postgres::table::{IfExists, TablePersistence};
+
+    #[test]
+    fn credentials_follow_connection_identity() {
+        let first = ConnectionProfile::default();
+        let key = super::credential_key("A", &first);
+        assert_ne!(key, super::credential_key("B", &first));
+        for changed in [
+            ConnectionProfile {
+                host: "other.invalid".into(),
+                ..first.clone()
+            },
+            ConnectionProfile {
+                port: 4321,
+                ..first.clone()
+            },
+            ConnectionProfile {
+                database: "other".into(),
+                ..first.clone()
+            },
+            ConnectionProfile {
+                user: "other".into(),
+                ..first.clone()
+            },
+            ConnectionProfile {
+                sslmode: "disable".into(),
+                ..first.clone()
+            },
+        ] {
+            assert_ne!(key, super::credential_key("A", &changed));
+        }
+    }
 
     #[test]
     fn parses_database_import_options() {

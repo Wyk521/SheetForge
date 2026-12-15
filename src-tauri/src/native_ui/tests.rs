@@ -337,3 +337,45 @@ fn wait(job: Job<Completed>) -> anyhow::Result<Completed> {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn automatic_check_obeys_settings_and_runs_once() {
+    let settings: crate::config::AppSettings =
+        serde_json::from_str(r#"{"check_updates":false}"#).unwrap();
+    assert!(!super::UpdateState::default().should_check_on_startup(settings.check_updates));
+    let mut enabled = super::UpdateState::default();
+    assert!(enabled.should_check_on_startup(true));
+    assert!(!enabled.should_check_on_startup(true));
+}
+
+#[test]
+fn explicit_refresh_rebinds_columns_and_zero_rows_preserve_existing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = table(dir.path(), "source.csv", "id,name\n001,Alice\n");
+    let target = dir.path().join("existing.xlsx");
+    fs::write(&target, b"keep").unwrap();
+    fs::write(&input.path, "name,id\nAlice,001\n").unwrap();
+    let Completed::Source(preview, Some(table)) = jobs::source_preview(input, true).unwrap() else {
+        panic!()
+    };
+    assert_eq!(preview.headers, ["name", "id"]);
+    assert_eq!(preview.rows[0], ["Alice", "001"]);
+    let options = MergeOptions {
+        filter_text: "unmatched".into(),
+        ..Default::default()
+    };
+    let path = target.clone();
+    let job = Job::start(Waker::new(|| {}), move |worker| {
+        jobs::write_output(
+            vec![*table],
+            options,
+            Destination::Excel {
+                path,
+                overwrite: true,
+            },
+            worker,
+        )
+    });
+    assert!(wait(job).is_err());
+    assert_eq!(fs::read(target).unwrap(), b"keep");
+}

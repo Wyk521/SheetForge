@@ -3,12 +3,12 @@ use crate::model::{
     build_output_plan, header_key, validate_mapping_targets, MergeOptions, SourceKind, SourceTable,
 };
 use crate::scan::{
-    csv_encoding, decode_csv_field, for_each_xlsx_preview_row, is_markup_workbook, is_xlsx_path,
+    decode_csv_field, for_each_xlsx_preview_row, is_markup_workbook, is_xlsx_path, open_csv_data,
     open_detected_workbook, open_xlsx_workbook, read_markup_workbook,
 };
 use anyhow::{Context, Result};
 use calamine::{open_workbook_auto, Data, Reader};
-use csv::{ByteRecord, ReaderBuilder};
+use csv::ByteRecord;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -103,6 +103,7 @@ fn source_sample(
             display: vec![],
         }));
     }
+    crate::scan::check_version(table)?;
     let key = sample_key(table);
     let cache = SAMPLES.get_or_init(|| {
         std::sync::Mutex::new(crate::file_cache::Cache::new(128, 64 * 1024 * 1024))
@@ -118,17 +119,8 @@ fn source_sample(
     let mut display = Vec::new();
     match table.kind {
         SourceKind::Csv { delimiter } => {
-            let encoding = csv_encoding(&table.path)?;
-            let mut csv = ReaderBuilder::new()
-                .has_headers(false)
-                .flexible(true)
-                .delimiter(delimiter)
-                .from_path(&table.path)?;
-            for record in csv
-                .byte_records()
-                .skip(table.header_row + table.header_rows - 1)
-                .take(limit)
-            {
+            let (mut csv, encoding) = open_csv_data(table, delimiter)?;
+            for record in csv.byte_records().take(limit) {
                 let row: Vec<String> = record?
                     .iter()
                     .map(|field| decode_csv_field(field, encoding))
@@ -267,7 +259,7 @@ pub fn preview_merged(
         for source_row in sample.values.iter().take(limit) {
             if let Some(output) = preview_mapped_row(source_row.clone(), table, &plan, options) {
                 if !options.deduplicate || seen.insert(output.clone()) {
-                    rows.push(output);
+                    rows.push(output.into_iter().map(Option::unwrap_or_default).collect());
                 }
             }
         }
@@ -363,8 +355,10 @@ pub fn preflight_for_destination(
         ));
     }
     let rows: u64 = enabled.iter().map(|table| table.estimated_rows).sum();
+    let mut paths = HashSet::new();
     let bytes: u64 = enabled
         .iter()
+        .filter(|table| paths.insert(&table.path))
         .filter_map(|table| std::fs::metadata(&table.path).ok())
         .map(|metadata| metadata.len())
         .sum();
@@ -415,6 +409,10 @@ pub fn preflight_for_destination(
             ));
             continue;
         }
+        if let Err(err) = crate::scan::check_version(table) {
+            issues.push(issue(IssueLevel::Error, "源文件已变化", &err.to_string()));
+            continue;
+        }
         let missing = union.difference(set).count();
         if missing > 0 {
             issues.push(issue(
@@ -442,20 +440,14 @@ pub fn preflight_for_destination(
             ));
         }
         if let SourceKind::Csv { delimiter } = table.kind {
-            match validate_csv(
-                &table.path,
-                delimiter,
-                table.header_row + table.header_rows - 1,
-                table.headers.len(),
-                10_000,
-            ) {
+            match validate_csv(table, delimiter, 10_000) {
                 Ok(check) => {
                     if let Some(line) = check.first_wider_line {
                         issues.push(issue(
-                            IssueLevel::Warning,
+                            IssueLevel::Error,
                             "CSV 数据列多于表头",
                             &format!(
-                                "{}：{} 行数据的非空列超出表头（首次出现在第 {line} 行），超出部分不会输出。",
+                                "{}：{} 行数据的非空列超出表头（首次出现在第 {line} 行），请修正后再输出。",
                                 table.display_name(),
                                 check.wider_rows
                             ),
@@ -470,10 +462,7 @@ pub fn preflight_for_destination(
             }
         }
     }
-    // PostgreSQL 目标表的列统一创建为 TEXT NULL，样本类型和“样本全空”
-    // 对数据库导入没有决策价值；老 pg 导入器也不会在正式 COPY 前重复抽样。
-    // 跳过这一步后，数据库预检查只做元数据、表头和 CSV 结构校验，避免导入前
-    // 再打开并读取每个 XLSX 工作表。
+    // PostgreSQL 使用可空文本列，类型抽样仅供 Excel 导出参考。
     if !database {
         let mut sampled_types = HashMap::<String, HashSet<&'static str>>::new();
         let mut non_empty_counts = HashMap::<String, usize>::new();
@@ -546,27 +535,31 @@ pub fn preflight_for_destination(
             &similar.join("；"),
         ));
     }
-    if !options.filter_text.trim().is_empty() {
-        if options.filter_column.trim().is_empty() {
-            issues.push(issue(
-                IssueLevel::Warning,
-                "筛选字段未填写",
-                "已设置筛选文本，但字段名为空，筛选不会生效。",
-            ));
-        } else if !plan
+    if enabled
+        .iter()
+        .any(|t| matches!(t.kind, SourceKind::Csv { .. }) && t.estimated_rows >= 10_000)
+    {
+        issues.push(issue(
+            IssueLevel::Info,
+            "CSV 抽样检查",
+            "每个文件预检前 10,000 条数据，输出时逐行核验，遇到表头以外的非空字段将中止。",
+        ));
+    }
+    if !options.filter_text.trim().is_empty()
+        && !options.filter_column.trim().is_empty()
+        && !plan
             .headers
             .iter()
             .any(|header| header_key(header) == header_key(&options.filter_column))
-        {
-            issues.push(issue(
-                IssueLevel::Error,
-                "筛选字段不存在",
-                &format!(
-                    "输出列中没有“{}”，筛选不会生效，请检查字段名。",
-                    options.filter_column
-                ),
-            ));
-        }
+    {
+        issues.push(issue(
+            IssueLevel::Error,
+            "筛选字段不存在",
+            &format!(
+                "输出列中没有“{}”，筛选不会生效，请检查字段名。",
+                options.filter_column
+            ),
+        ));
     }
     issues.sort_by_key(|item| std::cmp::Reverse(item.level));
     issues
@@ -579,40 +572,23 @@ pub struct CsvCheck {
     pub first_wider_line: Option<usize>,
 }
 
-/// 按实际读取方式校验 CSV：跳过表头及其上方的标题行，与扫描和合并一样
-/// 允许行宽不一致；只有数据行在表头之外仍有非空值时才会丢数据，需要提醒。
-pub fn validate_csv(
-    path: &std::path::Path,
-    delimiter: u8,
-    skipped_rows: usize,
-    header_width: usize,
-    max_rows: usize,
-) -> Result<CsvCheck> {
-    let encoding = csv_encoding(path)?;
-    let mut reader = ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .delimiter(delimiter)
-        .from_path(path)?;
+fn validate_csv(table: &SourceTable, delimiter: u8, max_rows: usize) -> Result<CsvCheck> {
+    let (mut reader, encoding) = open_csv_data(table, delimiter)?;
     let mut record = ByteRecord::new();
-    let mut line = 0;
+    let mut line = table.header_row + table.header_rows - 1;
     let mut check = CsvCheck::default();
     while check.rows < max_rows
         && reader
             .read_byte_record(&mut record)
-            .with_context(|| format!("第 {} 行格式异常", line + 1))?
+            .with_context(|| format!("第 {} 条记录格式异常", line + 1))?
     {
         line += 1;
-        if line <= skipped_rows {
-            continue;
-        }
         check.rows += 1;
-        let mut wider = false;
-        for (index, field) in record.iter().enumerate() {
-            let value = decode_csv_field(field, encoding);
-            wider |= index >= header_width && !value.trim().is_empty();
-        }
-        if wider {
+        if record
+            .iter()
+            .skip(table.headers.len())
+            .any(|f| !decode_csv_field(f, encoding).trim().is_empty())
+        {
             check.wider_rows += 1;
             check.first_wider_line.get_or_insert(line);
         }
@@ -665,6 +641,8 @@ mod cache_tests {
         let (bytes, _, errors) = encoding_rs::GBK.encode("编号,金额\n新值,9\n");
         assert!(!errors);
         std::fs::write(&path, bytes.as_ref())?;
+        assert!(preview_source(&table, 30).is_err());
+        let table = crate::scan::refresh_saved_table(&table)?;
         assert_eq!(
             preview_source(&table, 30)?.rows,
             vec![vec!["新值".to_owned(), "9".to_owned()]]
@@ -676,6 +654,7 @@ mod cache_tests {
     #[test]
     fn zero_row_preview_does_not_open_source() {
         let table = crate::model::SourceTable {
+            scanned_version: None,
             scanned_rows: None,
             path: "missing.xlsx".into(),
             sheet_name: "missing".into(),

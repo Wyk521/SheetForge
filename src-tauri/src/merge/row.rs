@@ -88,13 +88,6 @@ pub(super) fn mapped_row(
 ) -> Vec<CellValue> {
     let mut values = values;
     if row_mapping.identity && values.len() == plan.headers.len() {
-        // Empty strings in source cells become missing cells even when PG preserves
-        // explicit empty provenance strings. Match the general mapping below.
-        for value in &mut values {
-            if matches!(value, CellValue::Text(s) if s.is_empty()) {
-                *value = CellValue::Empty;
-            }
-        }
         return values;
     }
     let mut output = vec![CellValue::Empty; plan.headers.len()];
@@ -105,7 +98,7 @@ pub(super) fn mapped_row(
             } else {
                 values[source_index].transformed(transform)
             };
-            if output[output_index].is_empty() && !value.is_empty() {
+            if matches!(output[output_index], CellValue::Empty) {
                 output[output_index] = value;
             }
         }
@@ -124,51 +117,57 @@ pub(crate) fn preview_mapped_row(
     table: &SourceTable,
     plan: &OutputPlan,
     options: &MergeOptions,
-) -> Option<Vec<String>> {
+) -> Option<Vec<Option<String>>> {
     if is_blank_source_row(table.kind, &source) {
         return None;
     }
     let mapping = build_row_mapping(table, plan, options.mode);
     let output = mapped_row(source, &mapping, plan);
-    RowFilter::new(plan, options)
-        .accepts(&output)
-        .then(|| row_key(&output))
+    (has_data(&output, plan) && RowFilter::new(plan, options).accepts(&output)).then(|| {
+        output
+            .iter()
+            .map(|v| v.copy_text(false).map(Cow::into_owned))
+            .collect()
+    })
 }
 
-pub(super) fn row_key(row: &[CellValue]) -> Vec<String> {
-    row.iter().map(CellValue::as_text).collect()
+pub(super) fn has_data(row: &[CellValue], plan: &OutputPlan) -> bool {
+    row.iter().enumerate().any(|(i, v)| {
+        Some(i) != plan.source_file_column && Some(i) != plan.source_sheet_column && !v.is_empty()
+    })
 }
 
 pub(super) struct RowFilter {
     column: Option<usize>,
+    any_column: bool,
     needle: String,
     exclude: bool,
 }
 impl RowFilter {
     pub(super) fn new(plan: &OutputPlan, options: &MergeOptions) -> Self {
         let key = header_key(&options.filter_column);
-        let column = (!options.filter_text.is_empty())
-            .then(|| {
-                plan.headers
-                    .iter()
-                    .position(|header| header_key(header) == key)
-            })
-            .flatten();
         Self {
-            column,
-            needle: options.filter_text.to_lowercase(),
+            column: plan.headers.iter().position(|h| header_key(h) == key),
+            any_column: key.is_empty(),
+            needle: options.filter_text.trim().to_lowercase(),
             exclude: options.filter_exclude,
         }
     }
     pub(super) fn accepts(&self, row: &[CellValue]) -> bool {
-        let Some(column) = self.column else {
+        if self.needle.is_empty() {
             return true;
+        }
+        let matches = |v: &CellValue| {
+            v.copy_text(false)
+                .is_some_and(|s| s.to_lowercase().contains(&self.needle))
         };
-        let value = row
-            .get(column)
-            .and_then(|value| value.copy_text(false))
-            .unwrap_or_default();
-        let contains = value.to_lowercase().contains(&self.needle);
+        let contains = if self.any_column {
+            row.iter().any(matches)
+        } else if let Some(index) = self.column {
+            row.get(index).is_some_and(matches)
+        } else {
+            return false;
+        };
         if self.exclude {
             !contains
         } else {
@@ -256,6 +255,7 @@ impl CellValue {
             }
         }
     }
+    #[cfg(test)]
     pub(super) fn as_text(&self) -> String {
         self.copy_text(false)
             .map(Cow::into_owned)

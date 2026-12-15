@@ -1,5 +1,4 @@
 use crate::model::{header_key, make_default_mappings, normalize_headers, SourceKind, SourceTable};
-use std::collections::HashSet;
 use std::path::Path;
 pub(super) const AUTO_HEADER_ROWS: usize = 20;
 pub(super) fn source_table_from_headers(
@@ -12,6 +11,7 @@ pub(super) fn source_table_from_headers(
     estimated_rows: u64,
 ) -> SourceTable {
     SourceTable {
+        scanned_version: None,
         scanned_rows: None,
         path: path.to_owned(),
         sheet_name,
@@ -63,12 +63,6 @@ where
         .enumerate()
         .map(|(index, row)| {
             let non_empty = row.iter().filter(|cell| !cell.trim().is_empty()).count();
-            let unique = row
-                .iter()
-                .filter(|cell| !cell.trim().is_empty())
-                .map(|cell| cell.trim().to_lowercase())
-                .collect::<HashSet<_>>()
-                .len();
             let text = row
                 .iter()
                 .filter(|cell| cell.chars().any(char::is_alphabetic))
@@ -77,7 +71,7 @@ where
                 .get(index + 1)
                 .is_some_and(|next| next.len() == row.len() && row.len() > 1);
             let score = non_empty as i64 * 20 / max_width as i64
-                + unique as i64 * 4
+                + non_empty as i64 * 4
                 + text as i64 * 3
                 + i64::from(next_same) * 8
                 - index as i64;

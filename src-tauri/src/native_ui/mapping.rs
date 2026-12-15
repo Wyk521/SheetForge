@@ -119,6 +119,7 @@ pub(super) struct MappingView {
 
 impl MappingView {
     pub fn rebuild(&mut self, tables: &[SourceTable], headers: &[String], mode: MergeMode) {
+        let previous = std::mem::take(&mut self.groups);
         self.conflicts = find_same_table_conflicts(tables);
         self.groups = if mode == MergeMode::Manual {
             workspace::group_fields(tables, headers)
@@ -127,8 +128,17 @@ impl MappingView {
         };
         let valid_keys: HashSet<GroupKey> = self.groups.iter().map(group_key).collect();
         self.expanded.retain(|key| valid_keys.contains(key));
-        self.target_drafts.clear();
-        self.source_target_drafts.clear();
+        // A draft belongs to the original field(s), not to a reusable row index.
+        self.target_drafts.retain(|key, _| {
+            let old = previous.iter().find(|g| group_key(g) == *key);
+            let new = self.groups.iter().find(|g| group_key(g) == *key);
+            matches!((old,new),(Some(a), Some(b)) if a.members == b.members)
+        });
+        self.source_target_drafts.retain(|field, _| {
+            let old = previous.iter().find(|g| g.members.contains(field));
+            let new = self.groups.iter().find(|g| g.members.contains(field));
+            matches!((old,new),(Some(a), Some(b)) if group_key(a) == group_key(b))
+        });
         self.focused_group_input = None;
         self.focused_source_input = None;
         self.checked_sources.retain(|key, members| {
@@ -1128,7 +1138,7 @@ impl SheetForge {
                 }
             });
 
-        // Commit inline target rename on blur (matching Vue @change behavior),
+        // Commit inline target rename on blur,
         // skipping when the same row was just reset or a modal action was triggered.
         let opens_modal = actions.iter().any(|action| {
             matches!(
@@ -1404,8 +1414,9 @@ impl SheetForge {
     /// Flushes any uncommitted inline target-name drafts before leaving Step 2 or starting export.
     /// Returns `true` if a rename conflict dialog or validation error needs user attention first.
     pub(super) fn flush_mapping_drafts(&mut self, ui: &mut Ui<'_>) -> bool {
-        let group_drafts: Vec<_> = self.mapping_view.target_drafts.drain().collect();
+        let group_drafts = self.mapping_view.target_drafts.clone();
         for (key, draft) in group_drafts {
+            self.mapping_view.target_drafts.remove(&key);
             let Some(group) = self
                 .mapping_view
                 .groups
@@ -1430,8 +1441,9 @@ impl SheetForge {
             }
         }
 
-        let source_drafts: Vec<_> = self.mapping_view.source_target_drafts.drain().collect();
+        let source_drafts = self.mapping_view.source_target_drafts.clone();
         for (field, draft) in source_drafts {
+            self.mapping_view.source_target_drafts.remove(&field);
             let Some(mapping) = self
                 .sources
                 .get(field.0)

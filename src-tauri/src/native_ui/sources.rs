@@ -10,6 +10,8 @@ use std::{
     path::PathBuf,
 };
 
+type HeaderChanges = BTreeMap<(usize, usize), Vec<(usize, SourceTable)>>;
+
 struct SourceGroup {
     path: PathBuf,
     name: String,
@@ -70,8 +72,19 @@ impl SourceView {
         self.filter(sources);
     }
 
-    pub fn clear_header_drafts(&mut self) {
-        self.header_drafts.clear();
+    fn take_header_changes(&mut self, sources: &[SourceTable]) -> HeaderChanges {
+        let mut groups = BTreeMap::new();
+        for (index, target) in self.header_drafts.drain() {
+            if let Some(table) = sources.get(index) {
+                if (table.header_row, table.header_rows) != target {
+                    groups
+                        .entry(target)
+                        .or_insert_with(Vec::new)
+                        .push((index, table.clone()));
+                }
+            }
+        }
+        groups
     }
 
     pub fn paint_preview(
@@ -386,38 +399,23 @@ impl SheetForge {
         if self.is_busy() {
             return false;
         }
-        let pending: Vec<_> = self
-            .source_view
-            .header_drafts
-            .drain()
-            .filter_map(|(index, (start, count))| {
-                let table = self.sources.get(index)?;
-                ((table.header_row, table.header_rows) != (start, count))
-                    .then_some((index, start, count))
-            })
-            .collect();
-        if let Some((index, start, count)) = pending.into_iter().next() {
-            self.reload_single_table(ui, index, start, count);
-            return true;
+        let changes = self.source_view.take_header_changes(&self.sources);
+        if changes.is_empty() {
+            return false;
         }
-        false
-    }
-
-    fn reload_single_table(&mut self, ui: &mut Ui<'_>, index: usize, start: usize, count: usize) {
-        if self.is_busy() {
-            return;
-        }
-        let Some(table) = self.sources.get(index).cloned() else {
-            return;
-        };
-        let label = format!("正在重读表头：{}", table.display_name());
-        self.start(ui, &label, move |_| {
-            Ok(Completed::Reload(scan::reload_tables(
-                vec![(index, table)],
-                start,
-                count,
-            )))
+        self.start(ui, "正在重读表头…", move |_| {
+            let mut result = scan::TablesReloadedDto {
+                tables: Vec::new(),
+                failures: Vec::new(),
+            };
+            for ((start, count), tables) in changes {
+                let batch = scan::reload_tables(tables, start, count);
+                result.tables.extend(batch.tables);
+                result.failures.extend(batch.failures);
+            }
+            Ok(Completed::Reload(result))
         });
+        true
     }
 
     fn apply_group_header(&mut self, ui: &mut Ui<'_>, group_index: usize) {
@@ -437,6 +435,9 @@ impl SheetForge {
             .get(&first_index)
             .copied()
             .unwrap_or((first.header_row, first.header_rows));
+        for index in &group.members {
+            self.source_view.header_drafts.remove(index);
+        }
         let tables: Vec<_> = group
             .members
             .iter()
@@ -457,7 +458,7 @@ impl SheetForge {
         let mut changed = false;
         let mut collapse = None;
         let mut unify_group = None;
-        let mut reload_table = None;
+        let mut commit_headers = false;
         let mut preview = None;
         let mut removal = None;
         if self.source_view.rows.is_empty() {
@@ -624,8 +625,8 @@ impl SheetForge {
                                             .disabled(busy)
                                             .clicked()
                                     {
-                                        reload_table =
-                                            Some((table_index, table.suggested_header_row, 1));
+                                        draft = (table.suggested_header_row, 1);
+                                        commit_headers = true;
                                     }
                                 });
                                 ui.text(format_args!(
@@ -659,14 +660,8 @@ impl SheetForge {
                                     || (count_resp.focused()
                                         && ui.key_pressed_on(&count_resp, Key::Enter));
                                 if draft != saved {
-                                    if !any_focused || enter_pressed {
-                                        self.source_view.header_drafts.remove(&table_index);
-                                        if reload_table.is_none() {
-                                            reload_table = Some((table_index, draft.0, draft.1));
-                                        }
-                                    } else {
-                                        self.source_view.header_drafts.insert(table_index, draft);
-                                    }
+                                    self.source_view.header_drafts.insert(table_index, draft);
+                                    commit_headers |= !any_focused || enter_pressed;
                                 } else {
                                     self.source_view.header_drafts.remove(&table_index);
                                 }
@@ -694,8 +689,8 @@ impl SheetForge {
         }
         if let Some(group_index) = unify_group {
             self.apply_group_header(ui, group_index);
-        } else if let Some((index, start, count)) = reload_table {
-            self.reload_single_table(ui, index, start, count);
+        } else if commit_headers {
+            self.flush_header_drafts(ui);
         }
         if let Some(index) = preview {
             self.show_source_preview(ui, index, false);
@@ -736,6 +731,21 @@ impl SheetForge {
             == Some(true)
         {
             let old_count = self.sources.len();
+            let drafts = std::mem::take(&mut self.source_view.header_drafts);
+            let mut remaining = HashMap::new();
+            let mut next = 0;
+            for (i, table) in self.sources.iter().enumerate() {
+                let removed = match &removal {
+                    Removal::Group(p) => &table.path == p,
+                    Removal::Table(index) => i == *index,
+                };
+                if !removed {
+                    if let Some(draft) = drafts.get(&i) {
+                        remaining.insert(next, *draft);
+                    }
+                    next += 1;
+                }
+            }
             match removal {
                 Removal::Group(path) => {
                     self.source_view.collapsed.remove(&path);
@@ -750,7 +760,7 @@ impl SheetForge {
             self.source_preview = None;
             self.source_preview_index = None;
             self.mapping_view.clear_selection();
-            self.source_view.clear_header_drafts();
+            self.source_view.header_drafts = remaining;
             self.source_view.rebuild(&self.sources);
             self.refresh_plan();
             self.status = format!("已移除 {} 张表", old_count - self.sources.len());
@@ -766,6 +776,9 @@ impl SheetForge {
             return;
         }
         let table = self.sources[index].clone();
+        if refresh {
+            self.invalidate_results();
+        }
         self.source_preview = None;
         self.source_preview_index = Some(index);
         self.source_view.preview_grid.reset();
@@ -851,6 +864,22 @@ fn short_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submit_all_header_drafts_including_offscreen_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sheet.csv");
+        std::fs::write(&path, "A,B\nx,y\n1,2\n").unwrap();
+        let table = scan::scan_file(&path).unwrap().0.remove(0);
+        let sources = [table.clone(), table.clone(), table];
+        let mut view = SourceView::default();
+        view.header_drafts
+            .extend([(0, (2, 1)), (1, (1, 2)), (2, (2, 1))]);
+        let changes = view.take_header_changes(&sources);
+        assert_eq!(changes[&(2, 1)].len(), 2);
+        assert_eq!(changes[&(1, 2)][0].0, 1);
+        assert!(view.header_drafts.is_empty());
+    }
 
     #[test]
     fn bulk_selection_targets_matches_even_when_a_workbook_is_collapsed() {

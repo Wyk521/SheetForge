@@ -35,7 +35,10 @@ impl Deduplicator {
     pub(super) fn insert(&mut self, row: &[CellValue]) -> Result<bool> {
         let mut key = Vec::new();
         for value in row {
-            let text = value.copy_text(false).unwrap_or_default();
+            let Some(text) = value.copy_text(false) else {
+                key.extend_from_slice(&u64::MAX.to_le_bytes());
+                continue;
+            };
             key.extend_from_slice(&(text.len() as u64).to_le_bytes());
             key.extend_from_slice(text.as_bytes());
         }
@@ -111,11 +114,11 @@ mod tests {
         assert!(keys
             .insert(&[text("甲\0🙂"), text("a"), text("bc")])
             .unwrap());
-        // Keep the existing canonical string equality, including empty/missing cells.
+        // A missing field and an explicit empty string can produce different COPY values.
         assert!(keys
             .insert(&[CellValue::Empty, CellValue::Integer(1)])
             .unwrap());
-        assert!(!keys.insert(&[text(""), text("1")]).unwrap());
+        assert!(keys.insert(&[text(""), text("1")]).unwrap());
         assert!(keys.insert(&[text("")]).unwrap());
         drop(keys);
         assert!(!directory.exists());

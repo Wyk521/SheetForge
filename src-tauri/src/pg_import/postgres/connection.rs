@@ -60,6 +60,20 @@ fn tls_connector(mode: ProfileSslMode) -> Result<MakeTlsConnector> {
         .map_err(|error| AppError::context("初始化 TLS", None, None, error))
 }
 
+/// Use the original connection's transport settings for the cancellation packet.
+pub(crate) async fn cancel(
+    token: &tokio_postgres::CancelToken,
+    profile: &ConnectionProfile,
+) -> Result<()> {
+    let mode = ssl_mode(&profile.sslmode)?;
+    if mode == ProfileSslMode::Disable {
+        token.cancel_query(NoTls).await?;
+    } else {
+        token.cancel_query(tls_connector(mode)?).await?;
+    }
+    Ok(())
+}
+
 pub async fn connect(
     profile: &ConnectionProfile,
     password: Option<&str>,

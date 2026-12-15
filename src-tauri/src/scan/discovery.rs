@@ -17,14 +17,21 @@ pub fn supported_file(path: &Path) -> bool {
     )
 }
 
-pub fn collect_folder(folder: &Path) -> Vec<PathBuf> {
+pub fn collect_folder(folder: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let mut warnings = Vec::new();
     let mut paths: Vec<PathBuf> = WalkDir::new(folder)
         .follow_links(false)
         .into_iter()
-        .filter_map(Result::ok)
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry),
+            Err(err) => {
+                warnings.push(format!("目录读取失败：{err}"));
+                None
+            }
+        })
         .filter(|entry| entry.file_type().is_file() && supported_file(entry.path()))
         .map(|entry| entry.into_path())
         .collect();
     paths.sort_by_key(|path| path.to_string_lossy().to_lowercase());
-    paths
+    (paths, warnings)
 }

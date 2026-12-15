@@ -24,11 +24,22 @@ pub(crate) struct MarkupSheet {
 pub(crate) fn read_markup_workbook(path: &Path) -> Result<Vec<MarkupSheet>> {
     let bytes = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
     let content = decode_markup_document(&bytes);
-    match workbook_format(path)? {
+    let mut sheets = match workbook_format(path)? {
         WorkbookFormat::Html => read_html_tables(&content),
         WorkbookFormat::SpreadsheetXml => read_spreadsheet_xml(&content),
         _ => bail!("文件不是兼容表格"),
+    }?;
+    // The same deterministic names are used on scan, reload, preview and export.
+    let mut used = std::collections::HashSet::new();
+    for sheet in &mut sheets {
+        let base = sheet.name.clone();
+        let mut n = 1;
+        while !used.insert(sheet.name.to_lowercase()) {
+            n += 1;
+            sheet.name = format!("{base} ({n})");
+        }
     }
+    Ok(sheets)
 }
 
 pub(super) fn read_html_tables(html: &str) -> Result<Vec<MarkupSheet>> {
@@ -98,6 +109,9 @@ pub(super) fn read_html_tables(html: &str) -> Result<Vec<MarkupSheet>> {
 pub(super) fn read_spreadsheet_xml(xml: &str) -> Result<Vec<MarkupSheet>> {
     let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(false);
+    reader.config_mut().expand_empty_elements = true;
+    let mut occupied_until: Vec<usize> = Vec::new();
+    let mut row_number = 0usize;
     let mut sheets = Vec::new();
     let mut current_sheet: Option<MarkupSheet> = None;
     let mut current_row: Option<Vec<String>> = None;
@@ -111,21 +125,41 @@ pub(super) fn read_spreadsheet_xml(xml: &str) -> Result<Vec<MarkupSheet>> {
                 name if name.eq_ignore_ascii_case(b"Worksheet") => {
                     let name = xml_attribute(&event, b"Name", reader.decoder())
                         .unwrap_or_else(|| format!("Sheet{}", sheets.len() + 1));
+                    occupied_until.clear();
+                    row_number = 0;
                     current_sheet = Some(MarkupSheet {
                         name,
                         rows: Vec::new(),
                     });
                 }
                 name if name.eq_ignore_ascii_case(b"Row") && current_sheet.is_some() => {
+                    let next = xml_attribute(&event, b"Index", reader.decoder())
+                        .map(|s| s.parse::<usize>())
+                        .transpose()?
+                        .unwrap_or(row_number + 1);
+                    if next <= row_number || next > 1_048_576 {
+                        bail!("XML 行索引无效");
+                    }
+                    row_number = next;
                     current_row = Some(Vec::new());
                 }
                 name if name.eq_ignore_ascii_case(b"Cell") && current_row.is_some() => {
-                    if let Some(index) = xml_attribute(&event, b"Index", reader.decoder())
-                        .and_then(|value| value.parse::<usize>().ok())
-                    {
-                        let row = current_row.as_mut().expect("row checked above");
-                        while row.len() + 1 < index {
-                            row.push(String::new());
+                    let row = current_row.as_mut().context("缺少 XML 行")?;
+                    let mut col = row.len();
+                    if let Some(index) = xml_attribute(&event, b"Index", reader.decoder()) {
+                        col = index
+                            .parse::<usize>()?
+                            .checked_sub(1)
+                            .context("XML 列索引无效")?;
+                        if col < row.len() {
+                            bail!("XML 列索引重叠");
+                        }
+                    } else {
+                        while occupied_until
+                            .get(col)
+                            .is_some_and(|&end| end >= row_number)
+                        {
+                            col += 1;
                         }
                     }
                     merge_across = xml_attribute(&event, b"MergeAcross", reader.decoder())
@@ -133,6 +167,24 @@ pub(super) fn read_spreadsheet_xml(xml: &str) -> Result<Vec<MarkupSheet>> {
                         .transpose()
                         .context("XML 单元格 MergeAcross 必须是有效的列数")?
                         .unwrap_or(0);
+                    let down = xml_attribute(&event, b"MergeDown", reader.decoder())
+                        .map(|s| s.parse::<usize>())
+                        .transpose()?
+                        .unwrap_or(0);
+                    if col >= 16_384
+                        || col + usize::from(merge_across) >= 16_384
+                        || down > 1_048_576 - row_number
+                    {
+                        bail!("XML 合并范围超限");
+                    }
+                    let end = col + usize::from(merge_across) + 1;
+                    occupied_until.resize(occupied_until.len().max(end), 0);
+                    let span = &mut occupied_until[col..end];
+                    if span.iter().any(|&last| last >= row_number) {
+                        bail!("XML 合并单元格重叠");
+                    }
+                    span.fill(row_number + down);
+                    row.resize(col, String::new());
                     current_cell = Some(String::new());
                 }
                 name if name.eq_ignore_ascii_case(b"Data") && current_cell.is_some() => {
@@ -140,29 +192,6 @@ pub(super) fn read_spreadsheet_xml(xml: &str) -> Result<Vec<MarkupSheet>> {
                 }
                 _ => {}
             },
-            Event::Empty(event)
-                if event.local_name().as_ref().eq_ignore_ascii_case(b"Cell")
-                    && current_row.is_some() =>
-            {
-                if let Some(index) = xml_attribute(&event, b"Index", reader.decoder())
-                    .and_then(|value| value.parse::<usize>().ok())
-                {
-                    let row = current_row.as_mut().expect("row checked above");
-                    while row.len() + 1 < index {
-                        row.push(String::new());
-                    }
-                }
-                let merge_across = xml_attribute(&event, b"MergeAcross", reader.decoder())
-                    .map(|value| value.parse::<u16>())
-                    .transpose()
-                    .context("XML 单元格 MergeAcross 必须是有效的列数")?
-                    .unwrap_or(0);
-                let row = current_row.as_mut().expect("row checked above");
-                row.extend(std::iter::repeat_n(
-                    String::new(),
-                    usize::from(merge_across) + 1,
-                ));
-            }
             Event::Text(event) if in_data => {
                 let decoded = event.decode().context("无法解码 XML 单元格")?;
                 if let Some(cell) = current_cell.as_mut() {

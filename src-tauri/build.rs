@@ -1,18 +1,13 @@
 mod build_excelreader;
-#[cfg(all(feature = "cpui-ui", not(feature = "legacy-ui")))]
 #[path = "build_icon.rs"]
 mod build_icon;
 
 fn main() {
     build_excelreader::prepare();
-    #[cfg(feature = "legacy-ui")]
-    tauri_build::build();
 
-    #[cfg(all(feature = "cpui-ui", not(feature = "legacy-ui")))]
     embed_windows_icon();
 }
 
-#[cfg(all(feature = "cpui-ui", not(feature = "legacy-ui")))]
 fn embed_windows_icon() {
     use std::path::Path;
     use std::process::Command;

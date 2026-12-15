@@ -19,6 +19,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
@@ -42,9 +43,10 @@ def xml_hashes(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--baseline', default='v0.7.13')
+    parser.add_argument('--baseline', default='v0.8.2')
     parser.add_argument('--rerun-stages', nargs='*', default=[], help='remeasure only case:stage pairs with existing identical files')
     parser.add_argument('--rerun-cases', nargs='*', default=[], help='rerun measurements, keep the identical generated files')
+    parser.add_argument('--smoke', action='store_true', help='only the small CSV case')
     parser.add_argument('--large', action='store_true', help='also verify ten million rows once (no timing claim)')
     args = parser.parse_args()
     base = args.output.resolve()
@@ -52,19 +54,30 @@ def main():
     (base/'logs').mkdir(exist_ok=True)
     cases = json.loads((REPO/'scripts/performance/cases.json').read_text())
     cases = [c for c in cases if args.large or c['name'] != 'csv_10m_8']
-    (base/'cases.json').write_text(json.dumps(cases, indent=2))
-    baseline_sha = subprocess.check_output(['git','rev-parse',args.baseline], cwd=REPO, text=True).strip()
+    if args.smoke:
+        cases = [c for c in cases if c['name'] == 'csv_1k_16']
+    compression_cases = {'csv_1m_16', 'xlsx_inline_10k_512', 'xlsx_numeric_edges_100k_64'}
+    if args.smoke:
+        compression_cases.add('csv_1k_16')
+    baseline_sha = subprocess.check_output(['git','rev-parse','--verify',args.baseline+'^{commit}'], cwd=REPO, text=True).strip()
     source = hashlib.sha256()
-    for path in sorted((REPO/'src-tauri/src').rglob('*.rs')):
+    root = REPO/'src-tauri'
+    inputs = [*root.glob('src/**/*.rs'), *root.glob('build*.rs'), root/'Cargo.lock', root/'Cargo.toml',
+              *[p for p in (root/'excelreader').iterdir() if p.is_file()], Path(__file__).resolve()]
+    for path in sorted(inputs):
         source.update(str(path.relative_to(REPO)).encode()); source.update(path.read_bytes())
-    source.update((REPO/'src-tauri/Cargo.lock').read_bytes())
-    source.update((REPO/'src-tauri/Cargo.toml').read_bytes())
+    options = {k:v for k,v in os.environ.items() if k.startswith('CARGO_PROFILE_') or
+               k in ('RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET','RUSTC','CARGO_BUILD_RUSTFLAGS','SF_ZIP64','SF_COMPRESSION')}
+    profile = tomllib.loads((root/'Cargo.toml').read_text())['profile']['release']
     fingerprint = dict(baseline=baseline_sha, current_source=source.hexdigest(),
-        rustc=subprocess.check_output(['rustc','--version'], text=True).strip(),
-        profile='release opt-level=z lto=fat codegen-units=1', platform=platform.platform(), cases=cases)
+        rustc=subprocess.check_output(['rustc','-Vv'], text=True).strip(),
+        profile=profile, build_options=options, writer='rust_xlsxwriter', platform=platform.platform(), cases=cases)
     report_file = base/'matrix.json'
     report = json.loads(report_file.read_text()) if report_file.exists() else dict(metadata=fingerprint, runs=[], fixtures={}, outputs={})
-    assert report['metadata'] == fingerprint, 'Source/toolchain/cases changed: use a new output directory.'
+    if report['metadata'] != fingerprint:
+        raise RuntimeError('Source/toolchain/cases changed: use a new output directory.')
+    report['complete'] = False
+    (base/'cases.json').write_text(json.dumps(cases, indent=2))
     rerun_stages = {tuple(value.split(':',1)) for value in args.rerun_stages}
     if rerun_stages:
         known = {(r['case'],r['stage']) for r in report['runs'] if r['stage'] not in ('generate','stream_hash','verify_output','merge_xlsx_fast')}
@@ -75,11 +88,15 @@ def main():
         report['runs'] = [r for r in report['runs'] if r['case'] not in args.rerun_cases or r['stage'] == 'generate']
     def save(): report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2))
     save()
-    env_base = dict(os.environ, SF_REVIEW_DIR=str(base))
+    # Compare both revisions with the same writer. Compression levels only affect this backend.
+    env_base = dict(os.environ, SF_REVIEW_DIR=str(base), SHEETFORGE_EXCELREADER='off')
     binaries = {}
     def build(checkout, label):
         binary = base/f'engine-{label}'
-        if binary.exists() and report.get('built',{}).get(label): return binary
+        if report.get('built',{}).get(label):
+            if not binary.is_file() or digest(binary) != report['built'][label]:
+                raise RuntimeError(f'{label} executable changed. Use a fresh output directory.')
+            return binary
         print(f'BUILD {label}', flush=True)
         command = ['cargo','test','--manifest-path','src-tauri/Cargo.toml','--release','--locked','--no-run','--message-format=json']
         with (base/'logs'/f'build-{label}.log').open('w') as log:
@@ -88,16 +105,22 @@ def main():
         records = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
         artifact = next(item['executable'] for item in records if item.get('executable') and item.get('profile',{}).get('test'))
         shutil.copy2(artifact, binary)
-        report.setdefault('built',{})[label] = True; save()
+        report.setdefault('built',{})[label] = digest(binary); save()
         return binary
-    # Archive baseline sources; only inject the compatible, ignored measurement harness.
+    # Keep the matching harness from the archived revision.
     with tempfile.TemporaryDirectory(prefix='sheetforge-perf-baseline-') as temporary:
         checkout = Path(temporary)
         archive = subprocess.check_output(['git','archive',baseline_sha], cwd=REPO)
         import io
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar: tar.extractall(checkout, filter='data')
-        shutil.copy2(REPO/'src-tauri/src/database/performance_matrix.rs', checkout/'src-tauri/src/database/performance_matrix.rs')
-        with (checkout/'src-tauri/src/database.rs').open('a') as stream: stream.write('\n#[cfg(test)]\nmod performance_matrix;\n')
+        harness = checkout/'src-tauri/src/database/performance_matrix.rs'
+        if not harness.exists():
+            # The pre-matrix engine only supports the original measurement API.
+            original = 'd681344a9985fdc86d79ffefcff8ab563b86214c'
+            harness.write_bytes(subprocess.check_output(
+                ['git','show',original+':src-tauri/src/database/performance_matrix.rs'], cwd=REPO))
+            with (checkout/'src-tauri/src/database.rs').open('a') as stream:
+                stream.write('\n#[cfg(test)]\nmod performance_matrix;\n')
         binaries['baseline'] = build(checkout,'baseline')
     binaries['current'] = build(REPO,'current')
     def run(case, label, stage, repeat=0):
@@ -141,8 +164,16 @@ def main():
             if rerun_stages and (name,stage) not in rerun_stages: continue
             pairs = []
             for label in ('baseline','current'):
+                output_key = f'{name}-{label}'
+                measured = [r for r in report['runs'] if (r['case'],r['stage'],r['label']) == (name,stage,label)]
+                if stage == 'merge_xlsx' and (output_key not in report['outputs'] or not measured):
+                    # A retry must re-read the newly written file, not a cached verification.
+                    report['runs'] = [r for r in report['runs'] if not (
+                        r['case'] == name and r['label'] == label and
+                        r['stage'] in ('merge_xlsx','merge_xlsx_fast','verify_output','stream_hash'))]
+                    report['outputs'].pop(output_key, None)
                 for repeat in range(1 if huge else 3): pairs.append(run(case,label,stage,repeat))
-                if stage == 'merge_xlsx':
+                if stage == 'merge_xlsx' and output_key not in report['outputs']:
                     # Each revision's final output is read through the typed reader and
                     # hashed against its complete mapped source stream.
                     run(case,label,'stream_hash'); run(case,label,'verify_output')
@@ -150,11 +181,19 @@ def main():
             equal(case,stage,pairs)
             print(f'  PASS {stage}', flush=True)
         assert report['outputs'][f'{name}-baseline']==report['outputs'][f'{name}-current'], f'{name}: XML changed'
-        if name in ('csv_1m_16','xlsx_inline_10k_512','xlsx_numeric_edges_100k_64'):
+        if name in compression_cases:
             normal = report['outputs'][f'{name}-current']
-            for repeat in range(3): run(case,'current','merge_xlsx_fast',repeat)
-            run(case,'current','verify_output',1)
-            assert normal == xml_hashes(base/'fixtures'/name/'output.xlsx'), 'Fast compression changed cells/styles'
+            fast_key = f'{name}-fast'
+            if not any(r['case']==name and r['stage']=='merge_xlsx_fast' for r in report['runs']):
+                report['outputs'].pop(fast_key, None)
+            if fast_key not in report['outputs']:
+                report['runs'] = [r for r in report['runs'] if not (r['case']==name and
+                    (r['stage']=='merge_xlsx_fast' or (r['stage']=='verify_output' and r['repeat']==1)))]
+                for repeat in range(3): run(case,'current','merge_xlsx_fast',repeat)
+                run(case,'current','verify_output',1)
+                report['outputs'][fast_key] = xml_hashes(base/'fixtures'/name/'output.xlsx')
+                save()
+            assert normal == report['outputs'][fast_key], 'Fast compression changed cells/styles'
         # Cache reuse measured separately from the first preview; setup still affects RSS.
         if not huge and (not rerun_stages or (name,'source_preview_cached_warm') in rerun_stages):
             cached = []
@@ -185,7 +224,7 @@ def main():
             for stage in stages:
                 required += [(name,label,stage,repeat) for repeat in range(1 if huge else 3)]
             required += [(name,label,stage,0) for stage in ('stream_hash','verify_output')]
-        if name in ('csv_1m_16','xlsx_inline_10k_512','xlsx_numeric_edges_100k_64'):
+        if name in compression_cases:
             required += [(name,'current','merge_xlsx_fast',repeat) for repeat in range(3)]
             required += [(name,'current','verify_output',1)]
     found = {(r['case'],r['label'],r['stage'],r['repeat']) for r in report['runs']}

@@ -2,8 +2,6 @@
 mod dedup;
 use dedup::Deduplicator;
 mod row;
-#[cfg(feature = "legacy-ui")]
-mod tasks;
 mod xlsx;
 
 use crate::model::{
@@ -21,12 +19,6 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-};
-#[allow(unused_imports)]
-#[cfg(feature = "legacy-ui")]
-pub use tasks::{
-    spawn_merge, spawn_preflight, MergeFailedDto, MergeFinishedDto, MergeProgressDto,
-    PreflightDoneDto,
 };
 use xlsx::{finish_sink, RowQueue, XlsxSink};
 #[allow(unused_imports)]
@@ -107,7 +99,12 @@ pub(crate) fn merge_tables(
         drop(queue);
         let sink = writer.join().map_err(|_| anyhow!("Excel 写入线程异常"))??;
         match result? {
-            Some(rows) => finish_sink(sink, output, rows, cancel),
+            Some(rows) => {
+                for table in &enabled {
+                    crate::scan::check_version(table)?;
+                }
+                finish_sink(sink, output, rows, cancel)
+            }
             None => Ok(None),
         }
     })
@@ -188,7 +185,11 @@ fn merge_into_sink<S: RowSink>(
     emit: &dyn Fn(u64, u64, String),
     cancel: &AtomicBool,
 ) -> Result<Option<u64>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     for table in tables {
+        crate::scan::check_version(table)?;
         validate_mapping_targets(std::slice::from_ref(*table), options)?;
     }
     // 这些映射只依赖于表头和用户配置。之前每一行都会重新构建哈希表、
@@ -197,7 +198,13 @@ fn merge_into_sink<S: RowSink>(
         .iter()
         .map(|table| build_row_mapping(table, plan, options.mode))
         .collect::<Vec<_>>();
-    merge_appended(tables, &row_mappings, options, plan, sink, emit, cancel)
+    let rows = merge_appended(tables, &row_mappings, options, plan, sink, emit, cancel)?;
+    if rows.is_some() {
+        for table in tables {
+            crate::scan::check_version(table)?;
+        }
+    }
+    Ok(rows)
 }
 
 fn merge_appended<S: RowSink>(
@@ -239,13 +246,9 @@ fn merge_appended<S: RowSink>(
                         cancel,
                     )
                 };
-                for_each_csv_row(
-                    &table.path,
-                    delimiter,
-                    table.header_row,
-                    table.header_rows,
-                    |row| consume(row.into_iter().map(CellValue::Text).collect()),
-                )
+                for_each_csv_row(table, delimiter, |row| {
+                    consume(row.into_iter().map(CellValue::Text).collect())
+                })
                 .with_context(|| format!("处理 {} 时失败", table.display_name()))?;
             }
             SourceKind::Workbook => {
@@ -482,7 +485,7 @@ fn consume_append_row<S: RowSink>(
         return Ok(());
     }
     let output_row = mapped_row(values, row_mapping, plan);
-    if !filter.accepts(&output_row) {
+    if !row::has_data(&output_row, plan) || !filter.accepts(&output_row) {
         return Ok(());
     }
     if options.deduplicate && !dedup.insert(&output_row)? {
@@ -584,6 +587,7 @@ mod tests {
             transform: TransformOp::None,
         });
         let table = SourceTable {
+            scanned_version: None,
             scanned_rows: None,
             path: PathBuf::from("customers.csv"),
             sheet_name: "CSV".to_owned(),
@@ -612,6 +616,7 @@ mod tests {
     fn cancelled_merge_does_not_create_partial_output() {
         let headers = vec!["id".to_owned()];
         let table = SourceTable {
+            scanned_version: None,
             scanned_rows: None,
             path: PathBuf::from("does-not-need-to-exist.csv"),
             sheet_name: "CSV".to_owned(),
@@ -708,6 +713,7 @@ mod tests {
         mappings[0].target_name = "客户编号".to_owned();
         mappings[1].target_name = "客户姓名".to_owned();
         let table = SourceTable {
+            scanned_version: crate::file_cache::FileVersion::read(&path),
             scanned_rows: None,
             path,
             sheet_name: "CSV".to_owned(),

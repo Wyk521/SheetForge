@@ -47,6 +47,8 @@ pub struct ColumnMapping {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceTable {
+    #[serde(skip)]
+    pub(crate) scanned_version: Option<crate::file_cache::FileVersion>,
     /// Runtime only. Clones share the same blocks; saved schemes never contain source data.
     #[serde(skip)]
     pub(crate) scanned_rows: Option<std::sync::Arc<crate::scan::ScannedRows>>,
@@ -209,6 +211,14 @@ pub fn build_output_plan(tables: &[SourceTable], options: &MergeOptions) -> Outp
         MergeMode::Intersection => intersection_headers(&enabled),
     };
 
+    // Metadata may accompany business columns, never replace all of them.
+    if headers.is_empty() {
+        return OutputPlan {
+            headers,
+            source_file_column: None,
+            source_sheet_column: None,
+        };
+    }
     // 来源列先并入列集，使其能参与 output_order 排序（可排在任意位置），
     // 而不是固定追加在末尾。
     let source_file_name = options
@@ -254,7 +264,7 @@ pub fn build_output_plan(tables: &[SourceTable], options: &MergeOptions) -> Outp
     }
 }
 
-#[cfg(any(feature = "legacy-ui", test))]
+#[cfg(test)]
 pub fn common_header_keys(tables: &[SourceTable]) -> HashSet<String> {
     let enabled: Vec<&SourceTable> = tables.iter().filter(|table| table.enabled).collect();
     if enabled.len() < 2 {
@@ -361,6 +371,7 @@ mod tests {
     fn table(headers: &[&str]) -> SourceTable {
         let headers = headers.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         SourceTable {
+            scanned_version: None,
             scanned_rows: None,
             path: PathBuf::from("a.csv"),
             sheet_name: "CSV".to_owned(),

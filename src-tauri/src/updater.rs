@@ -3,9 +3,45 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "legacy-ui")]
-use tauri::{AppHandle, Emitter};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(crate) struct DownloadControl(AtomicU8);
+impl DownloadControl {
+    const ACTIVE: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const INSTALLING: u8 = 2;
+    pub fn can_cancel(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::ACTIVE
+    }
+    pub fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::ACTIVE,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    fn begin_install(&self) -> Result<()> {
+        if self
+            .0
+            .compare_exchange(
+                Self::ACTIVE,
+                Self::INSTALLING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            bail!("已取消下载");
+        }
+        Ok(())
+    }
+}
 
 const UPDATE_MANIFEST_URL: &str = "https://jp.kun.show:8443/sheetforge/latest.json";
 const UPDATE_DOWNLOAD_PREFIX: &str = "https://jp.kun.show:8443/sheetforge/releases/";
@@ -21,29 +57,6 @@ pub struct UpdateManifest {
     pub size: u64,
 }
 
-#[cfg(feature = "legacy-ui")]
-#[derive(Clone, Serialize)]
-struct UpdateResultDto {
-    version: String,
-    url: String,
-    sha256: String,
-    size: u64,
-    newer: bool,
-}
-
-#[cfg(feature = "legacy-ui")]
-#[derive(Clone, Serialize)]
-struct UpdateProgressDto {
-    downloaded: u64,
-    total: u64,
-}
-
-#[cfg(feature = "legacy-ui")]
-#[derive(Clone, Serialize)]
-struct UpdateFailedDto {
-    message: String,
-}
-
 /// Fetches the latest update manifest from the update mirror and reports whether it is newer
 /// than the running executable.
 pub fn check_latest() -> Result<(UpdateManifest, bool)> {
@@ -55,7 +68,11 @@ pub fn check_latest() -> Result<(UpdateManifest, bool)> {
 /// Downloads, verifies (size + SHA256), replaces the running executable, and launches the new
 /// version. Returns `Ok(())` only after the replacement process has stayed alive past startup;
 /// the caller should then exit cleanly.
-pub fn download_and_replace<F>(update: &UpdateManifest, on_progress: F) -> Result<()>
+pub fn download_and_replace<F>(
+    update: &UpdateManifest,
+    control: &DownloadControl,
+    on_progress: F,
+) -> Result<()>
 where
     F: FnMut(u64, u64),
 {
@@ -69,71 +86,20 @@ where
     {
         bail!("更新正在进行");
     }
-    let result = download_and_launch(update, on_progress);
+    let result = download_and_launch(update, control, on_progress);
     if result.is_err() {
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
     result
 }
 
-#[cfg(feature = "legacy-ui")]
-#[tauri::command]
-pub fn check_update(app: AppHandle) {
-    std::thread::spawn(move || match check_latest() {
-        Ok((update, newer)) => {
-            let _ = app.emit(
-                "update-result",
-                UpdateResultDto {
-                    version: update.version,
-                    url: update.url,
-                    sha256: update.sha256,
-                    size: update.size,
-                    newer,
-                },
-            );
-        }
-        Err(error) => emit_failure(&app, error),
-    });
-}
-
-#[cfg(feature = "legacy-ui")]
-#[tauri::command]
-pub fn install_update(app: AppHandle, update: UpdateManifest) -> Result<(), String> {
-    validate_manifest(&update).map_err(|error| format!("{error:#}"))?;
-    if !is_newer_version(&update.version, env!("CARGO_PKG_VERSION")) {
-        return Err("更新版本无效".to_owned());
-    }
-    if UPDATE_IN_PROGRESS
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("更新正在进行".to_owned());
-    }
-
-    std::thread::spawn(move || {
-        let result = download_and_launch(&update, |downloaded, total| {
-            let _ = app.emit(
-                "update-download-progress",
-                UpdateProgressDto { downloaded, total },
-            );
-        });
-        match result {
-            Ok(()) => {
-                let _ = app.emit("update-installing", ());
-                app.exit(0);
-            }
-            Err(error) => {
-                UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
-                emit_failure(&app, error);
-            }
-        }
-    });
-    Ok(())
-}
-
 fn fetch_manifest() -> Result<UpdateManifest> {
     let user_agent = format!("SheetForge/{}", env!("CARGO_PKG_VERSION"));
     let body = ureq::get(UPDATE_MANIFEST_URL)
+        .config()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .build()
         .header("User-Agent", &user_agent)
         .call()
         .context("无法连接更新服务器")?
@@ -161,24 +127,87 @@ fn validate_manifest(update: &UpdateManifest) -> Result<()> {
     Ok(())
 }
 
-fn download_and_launch<F>(update: &UpdateManifest, on_progress: F) -> Result<()>
+fn download_and_launch<F>(
+    update: &UpdateManifest,
+    control: &DownloadControl,
+    on_progress: F,
+) -> Result<()>
 where
     F: FnMut(u64, u64),
 {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (update, on_progress);
+        let _ = (update, control, on_progress);
         bail!("自动更新仅支持 Windows 便携版");
     }
 
     #[cfg(target_os = "windows")]
     {
-        download_and_restart_portable(update, on_progress)
+        download_and_restart_portable(update, control, on_progress)
+    }
+}
+
+// Only the coordinator owns the staging file. A stalled HTTP read cannot block
+// cancellation or leave a background worker able to replace the application.
+fn download_chunks(url: String) -> mpsc::Receiver<Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::sync_channel(2);
+    std::thread::spawn(move || {
+        let result = (|| -> Result<()> {
+            let mut response = ureq::get(&url)
+                .config()
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_global(Some(Duration::from_secs(300)))
+                .build()
+                .header(
+                    "User-Agent",
+                    concat!("SheetForge/", env!("CARGO_PKG_VERSION")),
+                )
+                .call()
+                .context("下载更新失败")?;
+            let mut reader = response.body_mut().as_reader();
+            let mut buffer = [0_u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut buffer).context("读取更新数据失败")?;
+                if tx.send(Ok(buffer[..n].to_vec())).is_err() || n == 0 {
+                    return Ok(());
+                }
+            }
+        })();
+        if let Err(err) = result {
+            let _ = tx.send(Err(err));
+        }
+    });
+    rx
+}
+
+fn next_chunk(
+    chunks: &mpsc::Receiver<Result<Vec<u8>>>,
+    control: &DownloadControl,
+    idle: Duration,
+) -> Result<Vec<u8>> {
+    let start = Instant::now();
+    loop {
+        if !control.can_cancel() {
+            bail!("已取消下载");
+        }
+        let remaining = idle.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            bail!("更新下载长时间无响应，请重试");
+        }
+        match chunks.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(chunk) => return chunk,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => bail!("更新下载中断"),
+        }
     }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn download_and_restart_portable<F>(update: &UpdateManifest, mut on_progress: F) -> Result<()>
+fn download_and_restart_portable<F>(
+    update: &UpdateManifest,
+    control: &DownloadControl,
+    mut on_progress: F,
+) -> Result<()>
 where
     F: FnMut(u64, u64),
 {
@@ -194,12 +223,7 @@ where
         fs::remove_file(&staged_exe).context("无法清理上次未完成的更新")?;
     }
 
-    let user_agent = format!("SheetForge/{}", env!("CARGO_PKG_VERSION"));
-    let mut response = ureq::get(&update.url)
-        .header("User-Agent", &user_agent)
-        .call()
-        .context("下载更新失败")?;
-    let mut reader = response.body_mut().as_reader();
+    let chunks = download_chunks(update.url.clone());
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -207,22 +231,18 @@ where
         .context("当前目录不可写，无法更新便携版")?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-
     let download_result = (|| -> Result<()> {
         loop {
-            let read = reader.read(&mut buffer).context("读取更新数据失败")?;
-            if read == 0 {
+            let buffer = next_chunk(&chunks, control, Duration::from_secs(20))?;
+            if buffer.is_empty() {
                 break;
             }
-            downloaded += read as u64;
+            downloaded += buffer.len() as u64;
             if downloaded > update.size || downloaded > MAX_UPDATE_SIZE {
                 bail!("更新文件大小不一致");
             }
-            output
-                .write_all(&buffer[..read])
-                .context("写入更新文件失败")?;
-            hasher.update(&buffer[..read]);
+            output.write_all(&buffer).context("写入更新文件失败")?;
+            hasher.update(&buffer);
             on_progress(downloaded, update.size);
         }
         output.flush().context("保存更新文件失败")?;
@@ -234,7 +254,7 @@ where
         if !actual_hash.eq_ignore_ascii_case(&update.sha256) {
             bail!("更新文件校验失败");
         }
-        Ok(())
+        control.begin_install()
     })();
 
     if let Err(error) = download_result {
@@ -318,16 +338,6 @@ fn launch_replacement(current_exe: &Path) -> Result<std::process::Child> {
     }
 }
 
-#[cfg(feature = "legacy-ui")]
-fn emit_failure(app: &AppHandle, error: anyhow::Error) {
-    let _ = app.emit(
-        "update-failed",
-        UpdateFailedDto {
-            message: format!("{error:#}"),
-        },
-    );
-}
-
 fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
     let trimmed = version.trim().trim_start_matches('v');
     let mut parts = trimmed.split('.');
@@ -351,6 +361,25 @@ fn is_newer_version(remote: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_download_cancels_before_replacement_only() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let control = DownloadControl::default();
+        assert!(next_chunk(&rx, &control, Duration::from_millis(2))
+            .unwrap_err()
+            .to_string()
+            .contains("无响应"));
+        assert!(control.cancel());
+        assert!(next_chunk(&rx, &control, Duration::from_secs(10))
+            .unwrap_err()
+            .to_string()
+            .contains("取消"));
+        assert!(control.begin_install().is_err());
+        let active = DownloadControl::default();
+        active.begin_install().unwrap();
+        assert!(!active.cancel());
+    }
 
     #[test]
     fn version_comparison_is_semantic() {
@@ -488,4 +517,17 @@ mod tests {
     fn native_update_restores_old_version_if_new_process_exits_early() {
         run_native_update_fixture(Some("fn main() {}"), true);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn portable_release_and_mirror_share_immutable_asset_names() {
+    let release = include_str!("../../.github/workflows/release.yml");
+    let mirror = include_str!("../../deploy/nb/sheetforge-mirror");
+    for asset in ["SheetForge.exe", "SHA256SUMS.txt"] {
+        assert!(release.contains(&format!("dist\\{asset}")));
+        assert!(mirror.contains(&format!(r#"select(.name == "{asset}")"#)));
+    }
+    assert!(!release.contains("--clobber"));
+    assert!(release.contains("$env:GITHUB_REF_NAME -cne $tag"));
 }

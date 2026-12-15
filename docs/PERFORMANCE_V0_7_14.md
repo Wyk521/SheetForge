@@ -4,7 +4,7 @@
 
 不增加自动内容样例。生产保留默认 XLSX 压缩，日期格式复用；低压缩实验收益不足，未上线开关。两种现有合并模式、独立来源改名、文件格式和数据库 COPY 保持兼容。
 
-复测入口：`npm run validate -- --postgres --performance --large --output /tmp/sheetforge-validation`。详见 [脚本说明](../scripts/performance/README.md)。本地检查为 Rust 103 项、前端 55 项行为加 16 项结构、真实 PostgreSQL 17 的 8 项集成用例；格式、Clippy、构建和审计通过，审计仍有 14 条既有允许警告。
+原版复测需检出 v0.7.14。当前版本的引擎测量入口见 [脚本说明](../scripts/performance/README.md)。本地检查为 Rust 103 项、前端 55 项行为加 16 项结构、真实 PostgreSQL 17 的 8 项集成用例；格式、Clippy、构建和审计通过，审计仍有 14 条既有允许警告。
 
 以下测量使用提交前候选的 Release 测试程序，普通路径与正式版一致；压缩对照仅存在于 `cfg(test)`。候选源码快照、原始 575 次阶段记录和浏览器结果保留在本次交付的验证包中。首次完整统计仍需读全表；后台逐步返回表头、跨重启元数据复用、编译档位以及远程 PostgreSQL 批次调优未纳入本轮发布，不对这些环节作提速承诺。
 
