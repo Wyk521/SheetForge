@@ -773,3 +773,43 @@ fn postgres_integration_workbook_order_dedup_and_late_failure() {
         db.cleanup().await;
     });
 }
+
+#[cfg(feature = "cpui-ui")]
+#[test]
+#[ignore = "only for a disposable cluster explicitly identified by SHEETFORGE_WAL_TEST_DATA"]
+fn wal_setting_on_disposable_cluster() {
+    let directory =
+        std::fs::canonicalize(std::env::var("SHEETFORGE_WAL_TEST_DATA").unwrap()).unwrap();
+    let profile = ConnectionProfile {
+        host: "127.0.0.1".into(),
+        port: std::env::var("SHEETFORGE_TEST_POSTGRES_PORT")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        sslmode: "disable".into(),
+        ..Default::default()
+    };
+    let password = std::env::var("SHEETFORGE_TEST_POSTGRES_PASSWORD").unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (client, _) = connection::connect(&profile, Some(&password)).await.unwrap();
+        let show = async |statement: &str| {
+            client.query_one(statement, &[]).await.unwrap().get::<_,String>(0)
+        };
+        let actual = show("SHOW data_directory").await;
+        assert_eq!(std::fs::canonicalize(actual).unwrap(), directory);
+        let before = show("SHOW wal_buffers").await;
+        if before == "4MB" {
+            client.batch_execute("SET ROLE pg_monitor").await.unwrap();
+            let error = super::apply_wal_buffers(&client).await.unwrap_err();
+            assert!(error.to_string().contains("权限不足"), "{error}");
+            client.batch_execute("RESET ROLE").await.unwrap();
+            let result = super::apply_wal_buffers(&client).await.unwrap();
+            assert!(result.contains("重启"));
+            assert_eq!(show("SHOW wal_buffers").await, before);
+            assert_eq!(show("SELECT setting FROM pg_file_settings WHERE name='wal_buffers' AND sourcefile LIKE '%postgresql.auto.conf'").await,"64MB");
+        } else {
+            assert_eq!(before, "64MB");
+            assert!(super::apply_wal_buffers(&client).await.unwrap().contains("未修改"));
+        }
+    });
+}

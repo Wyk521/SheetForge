@@ -115,8 +115,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item src-tauri\target\release\SheetForge.exe dist\SheetForge.exe
-          $hash = (Get-FileHash dist\SheetForge.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  SheetForge.exe" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
 
       - name: Sign executable when certificate is configured
         shell: pwsh
@@ -134,6 +132,12 @@ jobs:
             & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certificate /p $env:WINDOWS_CERTIFICATE_PASSWORD $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "代码签名失败: $($_.Name)" }
           }
+
+      - name: Hash the final executable
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist\SheetForge.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  SheetForge.exe" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
 
       - name: Attest portable executable
         uses: actions/attest-build-provenance@v3
@@ -155,7 +159,12 @@ jobs:
           $assets = @("dist\SheetForge.exe", "dist\SHA256SUMS.txt")
           gh release view $tag --repo "${{ github.repository }}" *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $assets --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "表格合并 $tag" --generate-notes
+            $notesFile = "docs/releases/$tag.md"
+            $notes = @("--generate-notes")
+            if (Test-Path -LiteralPath $notesFile) {
+              $notes = @("--notes-file", $notesFile)
+            }
+            gh release create $tag $assets --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "表格合并 $tag" @notes
           } else {
             gh release upload $tag $assets --repo "${{ github.repository }}" --clobber
           }

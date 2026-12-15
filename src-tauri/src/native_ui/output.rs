@@ -38,6 +38,15 @@ struct ProfileEditor {
     remember: bool,
     delete_confirm: bool,
     overwrite_confirm: bool,
+    wal_confirm: bool,
+}
+
+impl ProfileEditor {
+    fn saved_target(&self, profiles: &BTreeMap<String, ConnectionProfile>) -> bool {
+        !self.selected.is_empty()
+            && self.selected == self.name.trim()
+            && profiles.get(&self.selected) == Some(&self.profile)
+    }
 }
 
 pub(super) struct OutputView {
@@ -829,6 +838,7 @@ impl SheetForge {
         let mut test = false;
         let mut save = false;
         let mut delete = false;
+        let mut set_wal = false;
         let mut switched = false;
         let mut close = false;
         ui.sheet("profiles")
@@ -845,6 +855,23 @@ impl SheetForge {
                             switched = true;
                         }
                         let editor = &mut view.editor;
+                        if editor.wal_confirm && editor.saved_target(&view.profiles) {
+                            let profile = &editor.profile;
+                            ui.text("将 WAL 缓冲区设置为 64 MB？").w_fill();
+                            ui.text(format_args!(
+                                "连接「{}」\n{}@{}:{}/{}",
+                                editor.selected, profile.user, profile.host, profile.port, profile.database
+                            )).w_fill().selectable();
+                            ui.text("此设置影响该 PostgreSQL 实例上的所有数据库，需要服务器配置权限。当前值已达到或超过 64 MB 时不会修改。").w_fill();
+                            ui.text("写入后需管理员安排重启才会生效。SheetForge 不会重启服务。").w_fill();
+                            ui.row().gap(8).children(|ui| {
+                                if ui.button("取消").outline().clicked() {
+                                    editor.wal_confirm = false;
+                                }
+                                set_wal = ui.button("确认写入 64 MB").primary().clicked();
+                            });
+                            return;
+                        }
                         ui.text("连接名称").text_sm().muted();
                         if ui
                             .text_input(&mut editor.name)
@@ -929,6 +956,15 @@ impl SheetForge {
                                     editor.delete_confirm = true;
                                 }
                             });
+                            let saved = editor.saved_target(&view.profiles);
+                            if ui.button("设置 WAL 缓冲区为 64 MB").outline().disabled(!saved).clicked() {
+                                editor.wal_confirm = true;
+                                self.error = None;
+                                self.status.clear();
+                            }
+                            if !saved {
+                                ui.text("请先选择已保存的连接，或保存连接更改。").text_sm().muted();
+                            }
                         }
                         ui.text(&view.profiles_path)
                             .text_sm()
@@ -957,7 +993,21 @@ impl SheetForge {
         if close {
             ui.close_dialog("profiles");
         }
-        if test {
+        if set_wal && !busy && view.editor.saved_target(&view.profiles) {
+            view.editor.wal_confirm = false;
+            let name = view.editor.selected.clone();
+            let profile = view.editor.profile.clone();
+            let password = optional_password(&view.editor.password).or_else(|| {
+                (name == view.profile_name)
+                    .then(|| optional_password(&view.database_password))
+                    .flatten()
+            });
+            self.start_write(ui, "正在写入 PostgreSQL 配置…", move |_| {
+                jobs::runtime()?
+                    .block_on(database::set_wal_buffers(name, profile, password))
+                    .map(Completed::Status)
+            });
+        } else if test {
             let name = (!view.editor.selected.is_empty()).then(|| view.editor.selected.clone());
             let profile = view.editor.profile.clone();
             let password = optional_password(&view.editor.password);
@@ -1053,6 +1103,68 @@ fn issue_level(level: IssueLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wal_confirmation_tracks_only_the_selected_saved_server() {
+        use cpui::{App, Context, Offscreen};
+        #[derive(Default)]
+        struct Host(SheetForge);
+        impl App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if !ui.is_dialog_open("profiles") {
+                    ui.open_dialog("profiles");
+                }
+                self.0.profile_editor(ui);
+            }
+        }
+        let mut host = Host::default();
+        let view = &mut host.0.output_view;
+        assert!(!view.editor.saved_target(&view.profiles));
+        let first = ConnectionProfile {
+            host: "db.example".into(),
+            port: 6543,
+            ..Default::default()
+        };
+        view.profiles.insert("一".into(), first);
+        view.profiles
+            .insert("二".into(), ConnectionProfile::default());
+        view.select_profile_editor("一".into());
+        assert!(view.editor.saved_target(&view.profiles));
+        view.editor.profile.port = 4321;
+        assert!(!view.editor.saved_target(&view.profiles));
+        view.select_profile_editor("一".into());
+        let mut target = Offscreen::new(1024.0, 800.0, 1.0).unwrap();
+        let mut context = Context::new(Theme {
+            motion: 0.,
+            ..Theme::light()
+        });
+        let mut render = |host: &mut Host| {
+            context.frame(&mut target, host);
+            context
+                .accessibility()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, n)| n.value().or_else(|| n.label()).map(str::to_owned))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(render(&mut host).contains("设置 WAL 缓冲区为 64 MB"));
+        host.0.output_view.editor.wal_confirm = true;
+        let labels = render(&mut host);
+        for text in [
+            "db.example:6543",
+            "所有数据库",
+            "管理员安排重启",
+            "确认写入 64 MB",
+            "取消",
+        ] {
+            assert!(labels.contains(text), "{labels}");
+        }
+        host.0.output_view.select_profile_editor("二".into());
+        assert!(!host.0.output_view.editor.wal_confirm);
+        assert!(!render(&mut host).contains("确认写入"));
+        assert!(!host.0.is_busy());
+    }
 
     #[test]
     fn database_request_keeps_the_displayed_target_and_session_password() {

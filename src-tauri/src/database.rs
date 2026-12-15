@@ -83,6 +83,53 @@ pub async fn test_connection(
     Ok(info)
 }
 
+/// Only the explicit, confirmed action in the saved connection editor calls this.
+#[cfg(feature = "cpui-ui")]
+pub async fn set_wal_buffers(
+    name: String,
+    profile: ConnectionProfile,
+    password: Option<String>,
+) -> Result<String> {
+    if name.is_empty() || load_profiles()?.1.profiles.get(&name) != Some(&profile) {
+        return Err(anyhow!("连接已变更，请重新选择并确认要修改的服务器"));
+    }
+    validate_profile(&profile)?;
+    let resolved = resolve_password(Some(&name), password);
+    let (client, _) = connection::connect(&profile, resolved.as_deref())
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let message = apply_wal_buffers(&client).await?;
+    Ok(format!("{}:{} · {message}", profile.host, profile.port))
+}
+
+#[cfg(feature = "cpui-ui")]
+async fn apply_wal_buffers(client: &tokio_postgres::Client) -> Result<&'static str> {
+    let current: i64 = client
+        .query_one("SELECT pg_size_bytes(current_setting('wal_buffers'))", &[])
+        .await?
+        .get(0);
+    if current >= 64 * 1024 * 1024 {
+        return Ok("当前 WAL 缓冲区已达到或超过 64 MB，未修改配置。");
+    }
+    // ALTER SYSTEM cannot run inside an import transaction. Never reload or
+    // restart the server from this client.
+    if let Err(error) = client
+        .batch_execute("ALTER SYSTEM SET wal_buffers = '64MB'")
+        .await
+    {
+        if error.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) {
+            return Err(anyhow!(
+                "权限不足，请联系管理员设置 wal_buffers，或使用有该参数 ALTER SYSTEM 权限的账号。"
+            ));
+        }
+        if let Some(db) = error.as_db_error() {
+            return Err(anyhow!("无法写入 WAL 缓冲区配置：{}", db.message()));
+        }
+        return Err(anyhow!("未能确认写入结果，请管理员核对服务器配置：{error}"));
+    }
+    Ok("已写入 64 MB 配置，请管理员安排重启 PostgreSQL 后生效。")
+}
+
 fn validate_profile(profile: &ConnectionProfile) -> Result<()> {
     if profile.host.trim().is_empty() {
         return Err(anyhow!("主机不能为空"));

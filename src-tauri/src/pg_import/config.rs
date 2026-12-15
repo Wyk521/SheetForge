@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AppError, Result};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionProfile {
     pub host: String,
