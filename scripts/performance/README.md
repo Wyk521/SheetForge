@@ -19,3 +19,17 @@ npm run validate -- --postgres --performance --large --output /tmp/sheetforge-va
 每个阶段单独保留日志，失败只输出末尾；`validation.json`、`matrix.json` 为汇总。可分别运行 `python3 scripts/performance_matrix.py ...` 或 `python3 scripts/performance_frontend.py ...` 定位已确认的失败，无需重做无关检查。
 
 压缩等级 3/6 作为 `cfg(test)` 实验保留，不暴露到生产界面。完整导出收益不足 10%，且文件体积增加，本轮不增加快速导出选项。
+
+## 本地 PostgreSQL 的 WAL 对照
+
+使用 Python 3.12+、Rust 和本机 PostgreSQL 17 的 `initdb`、`pg_ctl`、`psql`，在普通用户下从仓库根目录运行。请将临时目录放在要测的磁盘上。脚本编译 Release 测试程序，生成百列 XLSX，创建仅监听回环地址、随机端口和随机 SCRAM 密码的临时实例。它不接受现有数据库地址。每组重启临时实例，保留同步提交和正常 WAL，导入后检查行数、比较二进制导出哈希。输出每轮一行 JSON，含扫描和写入耗时、WAL 写满次数及写入时间。结束后删除临时实例及样本。
+
+```sh
+# 12 个不同工作簿，每本 10 万行，第二轮反向执行
+python3 scripts/performance/pg_wal.py --buffers-mb 4 16 64 --runs 2
+
+# 210 个文件名复用一份工作簿，建议临时盘至少预留 60 GiB
+python3 scripts/performance/pg_wal.py --repeat-source --files 210 --buffers-mb 4 64
+```
+
+`native_sheets` 表示实际使用 ExcelReader 扫描的表数。可按[构建说明](../../README.md#从源码构建与测试)在运行前设置 `SHEETFORGE_EXCELREADER=required`。单一配置只输出哈希，需与基准自行对照。参考[本地 PG 对照及开源工具实测](../../docs/benchmarks/postgres-wal-100-columns.md)。

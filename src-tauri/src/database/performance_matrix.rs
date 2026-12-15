@@ -480,9 +480,11 @@ fn run() -> Result<()> {
             runtime.block_on(async{
                 let profile=crate::pg_import::config::ConnectionProfile{host:"127.0.0.1".into(),port:std::env::var("SF_PG_PORT")?.parse()?,database:"postgres".into(),user:"postgres".into(),sslmode:"disable".into()};
                 let request=super::DatabaseImportRequest{profile_name:String::new(),password:None,remember_password:false,schema:"public".into(),table:"sf_performance".into(),if_exists:"replace".into(),copy_format:stage.trim_start_matches("pg_").into(),table_persistence:"logged".into(),empty_as_null:true,fast_mode:false};
-                let out=super::engine::import_database(tables.clone(),opts.clone(),request,profile.clone(),None,Arc::new(AtomicBool::new(false)),&|_,_,_|{}).await?.unwrap();
+                // The isolated WAL benchmark creates a fresh SCRAM password per cluster.
+                let password = std::env::var("SF_PG_PASSWORD").ok();
+                let out=super::engine::import_database(tables.clone(),opts.clone(),request,profile.clone(),password.clone(),Arc::new(AtomicBool::new(false)),&|_,_,_|{}).await?.unwrap();
                 let elapsed_ms=at.elapsed().as_secs_f64()*1000.;assert_eq!(out.rows,expected);
-                let (client,_)=crate::pg_import::postgres::connection::connect(&profile,None).await?;let count:i64=client.query_one("SELECT count(*) FROM public.sf_performance",&[]).await?.get(0);assert_eq!(count as u64,expected);
+                let (client,_)=crate::pg_import::postgres::connection::connect(&profile,password.as_deref()).await?;let count:i64=client.query_one("SELECT count(*) FROM public.sf_performance",&[]).await?.get(0);assert_eq!(count as u64,expected);
                 let field=crate::model::build_output_plan(&tables,&opts).headers[0].clone();let ids=crate::pg_import::schema::identifier::map_identifiers(&[field]);
                 // This benchmark always replaces the table with a fresh heap.
                 // A synchronized sequential scan with LIMIT 1 can start mid-table.
