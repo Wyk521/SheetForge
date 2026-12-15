@@ -175,7 +175,7 @@ impl Capture {
         self.raw.clear();
         let bytes = block.len();
         IN_USE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|&n| n <= self.budget)
             })
             .ok()?;
