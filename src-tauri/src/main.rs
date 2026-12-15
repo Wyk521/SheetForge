@@ -6,6 +6,7 @@ mod config;
 mod database;
 #[cfg(test)]
 mod engine_tests;
+mod excelreader;
 mod file_cache;
 mod inspect;
 mod inspect_similarity;

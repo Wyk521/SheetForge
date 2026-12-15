@@ -8,6 +8,8 @@ mod header;
 mod markup;
 mod tasks;
 mod workbook;
+#[cfg(test)]
+pub(crate) use workbook::scanned_natively;
 
 use self::csv::{csv_encoding_suspicious, scan_csv, scan_csv_auto};
 // Keep the original module surface for callers while implementations live in domains.
@@ -41,11 +43,9 @@ pub use tasks::{ScanFinishedDto, ScanProgressDto, TableReloadedDto, TablesReload
 pub(crate) use workbook::for_each_xlsx_row;
 #[allow(unused_imports)]
 pub(crate) use workbook::XlsxStreamBounds;
-pub(crate) use workbook::XlsxWorkbook;
-pub(crate) use workbook::{
-    for_each_xlsx_preview_row, for_each_xlsx_source_row, open_detected_workbook, open_xlsx_workbook,
-};
+pub(crate) use workbook::{for_each_xlsx_preview_row, open_detected_workbook, open_xlsx_workbook};
 use workbook::{scan_workbook_auto_headers, scan_workbook_sheet, scan_xlsx_auto_headers};
+pub(crate) use workbook::{MergeBook, XlsxWorkbook};
 
 pub(crate) fn invalidate_cached_source(path: &Path) {
     csv::clear_encoding(path);

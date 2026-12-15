@@ -1,4 +1,5 @@
 use super::{CellValue, MergeSummary, RowSink};
+use crate::excelreader::{Value, Writer};
 use crate::model::OutputPlan;
 use anyhow::{anyhow, Context, Result};
 use rust_xlsxwriter::{Color, ExcelDateTime, Format, FormatAlign, FormatBorder, Workbook};
@@ -26,6 +27,7 @@ pub(super) fn finish_sink(
     Ok(Some(summary))
 }
 pub(super) struct XlsxSink {
+    native: Option<Writer>,
     workbook: Workbook,
     plan: OutputPlan,
     header_format: Format,
@@ -40,10 +42,14 @@ pub(super) struct XlsxSink {
 const XLSX_MAX_CELL_CHARS: usize = 32_767;
 
 impl XlsxSink {
-    pub(super) fn new(plan: OutputPlan) -> Result<Self> {
-        Self::new_with_limit(plan, XLSX_MAX_DATA_ROWS)
+    pub(super) fn new(plan: OutputPlan, output: &Path) -> Result<Self> {
+        Self::build(plan, XLSX_MAX_DATA_ROWS, Writer::create(output))
     }
+    #[cfg(test)]
     pub(super) fn new_with_limit(plan: OutputPlan, max_data_rows: u32) -> Result<Self> {
+        Self::build(plan, max_data_rows, None)
+    }
+    fn build(plan: OutputPlan, max_data_rows: u32, native: Option<Writer>) -> Result<Self> {
         if max_data_rows == 0 || max_data_rows > XLSX_MAX_DATA_ROWS {
             return Err(anyhow!("无效的 Sheet 行数限制"));
         }
@@ -54,6 +60,7 @@ impl XlsxSink {
             .set_align(FormatAlign::Center)
             .set_border(FormatBorder::Thin);
         let mut sink = Self {
+            native,
             workbook: Workbook::new(),
             plan,
             header_format,
@@ -79,6 +86,19 @@ impl XlsxSink {
             .set_zip_compression_level(if enabled { 3 } else { 6 });
     }
     fn add_sheet(&mut self) -> Result<()> {
+        if let Some(writer) = &mut self.native {
+            if self.row_in_sheet > 0 {
+                self.current_sheet += 1;
+            }
+            self.row_in_sheet = 0;
+            return writer.emit(
+                self.current_sheet + 1,
+                self.plan
+                    .headers
+                    .iter()
+                    .map(|s| Ok(Value::Header(s, suggested_width(s)))),
+            );
+        }
         let index = self.workbook.worksheets().len();
         let worksheet = self.workbook.add_worksheet_with_constant_memory()?;
         worksheet.set_name(format!("合并结果_{:03}", index + 1))?;
@@ -91,84 +111,56 @@ impl XlsxSink {
         self.row_in_sheet = 0;
         Ok(())
     }
-    pub(super) fn write_row(&mut self, values: Vec<CellValue>) -> Result<()> {
+    pub(super) fn write_row(&mut self, mut values: Vec<CellValue>) -> Result<()> {
         if self.row_in_sheet >= self.max_data_rows {
             self.add_sheet()?;
         }
-        let excel_row = self.row_in_sheet + 1;
-        let worksheet = self.workbook.worksheet_from_index(self.current_sheet)?;
-        for (column, value) in values.into_iter().enumerate() {
+        for value in &mut values {
             match value {
-                CellValue::Empty => {}
-                CellValue::Text(mut v) => {
-                    if v.len() > XLSX_MAX_CELL_CHARS {
-                        if let Some((end, _)) = v.char_indices().nth(XLSX_MAX_CELL_CHARS) {
-                            v.truncate(end);
-                            self.truncated_cells += 1;
-                        }
-                    }
-                    worksheet.write_string(excel_row, column as u16, v)?;
-                }
-                CellValue::Integer(v) => {
-                    // f64 只能精确表示 2^53 以内的整数；超出的整数值（如 18 位
-                    // 编号）以文本写出，避免尾数被静默截断。
-                    if (v as f64) as i64 == v {
-                        worksheet.write_number(excel_row, column as u16, v as f64)?;
-                    } else {
-                        worksheet.write_string(excel_row, column as u16, v.to_string())?;
+                CellValue::Text(v) if v.len() > XLSX_MAX_CELL_CHARS => {
+                    let mut units = 0;
+                    if let Some((end, _)) = v.char_indices().find(|(_, c)| {
+                        units += c.len_utf16();
+                        units > XLSX_MAX_CELL_CHARS
+                    }) {
+                        v.truncate(end);
+                        self.truncated_cells += 1;
                     }
                 }
-                CellValue::Number(v) => {
-                    worksheet.write_number(excel_row, column as u16, v)?;
+                // Compare in i128 to avoid saturating an out-of-range float to i64::MAX.
+                CellValue::Integer(n) if *n as f64 as i128 != i128::from(*n) => {
+                    *value = CellValue::Text(n.to_string());
                 }
-                CellValue::Boolean(v) => {
-                    worksheet.write_boolean(excel_row, column as u16, v)?;
-                }
-                CellValue::DateTime {
-                    year,
-                    month,
-                    day,
-                    hour,
-                    minute,
-                    second,
-                    millisecond,
-                } => {
-                    let datetime = ExcelDateTime::from_ymd(year, month, day)?.and_hms(
-                        hour as u16,
-                        minute,
-                        f64::from(second) + f64::from(millisecond) / 1000.0,
-                    )?;
-                    let format = if millisecond > 0 {
-                        &self.datetime_formats[2]
-                    } else if hour == 0 && minute == 0 && second == 0 {
-                        &self.datetime_formats[0]
-                    } else {
-                        &self.datetime_formats[1]
-                    };
-                    worksheet.write_datetime_with_format(
-                        excel_row,
-                        column as u16,
-                        &datetime,
-                        format,
-                    )?;
-                }
-                CellValue::Time {
-                    hour,
-                    minute,
-                    second,
-                    millisecond,
-                } => {
-                    let time = ExcelDateTime::from_hms(
-                        hour as u16,
-                        minute,
-                        f64::from(second) + f64::from(millisecond) / 1000.0,
-                    )?;
-                    worksheet.write_datetime_with_format(
-                        excel_row,
-                        column as u16,
-                        &time,
-                        &self.datetime_formats[if millisecond > 0 { 4 } else { 3 }],
-                    )?;
+                _ => {}
+            }
+        }
+        if let Some(writer) = &mut self.native {
+            writer.emit(0, values.iter().map(output_value))?;
+        } else {
+            let row = self.row_in_sheet + 1;
+            let sheet = self.workbook.worksheet_from_index(self.current_sheet)?;
+            for (column, value) in values.iter().enumerate() {
+                let col = column as u16;
+                match output_value(value)? {
+                    Value::Empty => {}
+                    Value::Text(s) => {
+                        sheet.write_string(row, col, s)?;
+                    }
+                    Value::Number(n) => {
+                        sheet.write_number(row, col, n)?;
+                    }
+                    Value::Bool(b) => {
+                        sheet.write_boolean(row, col, b)?;
+                    }
+                    Value::Date(n, style) => {
+                        sheet.write_number_with_format(
+                            row,
+                            col,
+                            n,
+                            &self.datetime_formats[style],
+                        )?;
+                    }
+                    Value::Header(..) => unreachable!(),
                 }
             }
         }
@@ -179,10 +171,59 @@ impl XlsxSink {
         self.current_sheet + 1
     }
     pub(super) fn save(mut self, output: &Path) -> Result<()> {
+        if let Some(writer) = self.native {
+            return writer.save(output);
+        }
         self.workbook
             .save(output)
             .with_context(|| format!("无法写入 {}，请确认文件未被 Excel 占用", output.display()))
     }
+}
+
+fn output_value(value: &CellValue) -> Result<Value<'_>> {
+    Ok(match *value {
+        CellValue::Empty => Value::Empty,
+        CellValue::Text(ref s) => Value::Text(s),
+        CellValue::Integer(n) => Value::Number(n as f64),
+        CellValue::Number(n) => Value::Number(n),
+        CellValue::Boolean(b) => Value::Bool(b),
+        CellValue::DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millisecond,
+        } => {
+            let datetime = ExcelDateTime::from_ymd(year, month, day)?.and_hms(
+                hour as u16,
+                minute,
+                f64::from(second) + f64::from(millisecond) / 1000.0,
+            )?;
+            let style = if millisecond > 0 {
+                2
+            } else if hour == 0 && minute == 0 && second == 0 {
+                0
+            } else {
+                1
+            };
+            Value::Date(datetime.to_excel(), style)
+        }
+        CellValue::Time {
+            hour,
+            minute,
+            second,
+            millisecond,
+        } => {
+            let time = ExcelDateTime::from_hms(
+                hour as u16,
+                minute,
+                f64::from(second) + f64::from(millisecond) / 1000.0,
+            )?;
+            Value::Date(time.to_excel(), if millisecond > 0 { 4 } else { 3 })
+        }
+    })
 }
 
 type Batch = Vec<Vec<CellValue>>;
@@ -240,4 +281,39 @@ pub(super) fn suggested_width(header: &str) -> f64 {
         .map(|ch| if ch.is_ascii() { 1 } else { 2 })
         .sum();
     (units as f64 + 4.0).clamp(12.0, 32.0)
+}
+
+#[cfg(all(test, bundled_excelreader))]
+#[test]
+fn native_output_splits_and_only_replaces_after_save() {
+    use calamine::{open_workbook_auto, Data, Reader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("输出.xlsx");
+    std::fs::write(&path, b"original").unwrap();
+    let plan = OutputPlan {
+        headers: vec!["编号".into(), "说明".into()],
+        source_file_column: None,
+        source_sheet_column: None,
+    };
+    let mut sink = XlsxSink::build(plan, 1, Some(Writer::create(&path).unwrap())).unwrap();
+    let row = || {
+        vec![
+            CellValue::Integer(i64::MAX),
+            CellValue::Text("🙂".repeat(16384)),
+        ]
+    };
+    sink.write_row(row()).unwrap();
+    sink.write_row(row()).unwrap();
+    assert_eq!(sink.truncated_cells, 2);
+    assert_eq!(sink.sheet_count(), 2);
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    sink.save(&path).unwrap();
+    let mut result = open_workbook_auto(&path).unwrap();
+    assert_eq!(result.sheet_names(), ["合并结果_001", "合并结果_002"]);
+    for sheet in result.sheet_names() {
+        let cells = result.worksheet_range(&sheet).unwrap();
+        assert_eq!(cells[(0, 0)], Data::String("编号".into()));
+        assert_eq!(cells[(1, 0)], Data::String(i64::MAX.to_string()));
+        assert_eq!(cells[(1, 1)], Data::String("🙂".repeat(16383)));
+    }
 }

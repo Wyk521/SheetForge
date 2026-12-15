@@ -155,6 +155,10 @@ fn generate(dir: &Path, c: &Case) -> Result<Value> {
             out.flush()?;
         } else {
             let mut wb = Workbook::new();
+            // A single XML entry may exceed 4 GiB before compression.
+            if std::env::var_os("SF_ZIP64").is_some() {
+                wb.use_zip_large_file(true);
+            }
             if let Ok(level) = std::env::var("SF_COMPRESSION") {
                 wb.set_zip_compression_level(level.parse::<u8>()?);
             }
@@ -266,6 +270,15 @@ fn run() -> Result<()> {
         assert_eq!(scanned.tables.len(), c.files * c.sheets);
         assert!(scanned.tables.iter().all(|t| t.headers.len() == c.cols));
         println!("SCAN_MS {}", started.elapsed().as_secs_f64() * 1000.);
+        let native = scanned
+            .tables
+            .iter()
+            .filter(|t| scan::scanned_natively(t))
+            .count();
+        println!("NATIVE_SHEETS {native}/{}", scanned.tables.len());
+        if std::env::var_os("SF_REQUIRE_NATIVE").is_some() {
+            assert_eq!(native, scanned.tables.len(), "unexpected reader fallback");
+        }
         println!(
             "CACHED {}",
             scanned
@@ -471,8 +484,9 @@ fn run() -> Result<()> {
                 let elapsed_ms=at.elapsed().as_secs_f64()*1000.;assert_eq!(out.rows,expected);
                 let (client,_)=crate::pg_import::postgres::connection::connect(&profile,None).await?;let count:i64=client.query_one("SELECT count(*) FROM public.sf_performance",&[]).await?.get(0);assert_eq!(count as u64,expected);
                 let field=crate::model::build_output_plan(&tables,&opts).headers[0].clone();let ids=crate::pg_import::schema::identifier::map_identifiers(&[field]);
-                // Full row count and long identifier are checked after COPY, outside measured import time.
-                let sql=format!("SELECT {} FROM public.sf_performance LIMIT 1",crate::pg_import::schema::identifier::quote_identifier(&ids[0].database));
+                // This benchmark always replaces the table with a fresh heap.
+                // A synchronized sequential scan with LIMIT 1 can start mid-table.
+                let sql=format!("SELECT {} FROM public.sf_performance WHERE ctid = '(0,1)'::tid",crate::pg_import::schema::identifier::quote_identifier(&ids[0].database));
                 let id:String=client.query_one(&sql,&[]).await?.get(0);assert_eq!(id,text_value(&c,0,0,1,0));
                 Ok::<_,anyhow::Error>(json!({"measured_ms":elapsed_ms,"rows":out.rows,"bytes":out.bytes,"batches":out.batches,"verified":true}))
             })?

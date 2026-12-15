@@ -56,10 +56,13 @@
 
 ## 从源码构建与测试
 
-仅需安装稳定版 [Rust](https://rustup.rs/)（默认启用 `cpui-ui` 特性，无需 Node.js）：
+默认使用稳定版 [Rust](https://rustup.rs/) 和 CPUI。要构建包含 [ExcelReader 7.5.4](https://github.com/GabrielMarquezMatte/ExcelReader/tree/169179fc306f18b1f1fece09734022d4eeb1d73b) 的 Windows x64 便携版，构建机还需 .NET 11 SDK、Python 3、curl 和 Visual Studio C++ 桌面开发工具。首次构建会下载并校验固定版本的源码，通过 NativeAOT 生成本机库并嵌入可执行文件。用户端无需安装 .NET 或 Python。
+
+第一次使用时，程序将内置库和许可声明释放到用户缓存目录下的 `SheetForge/<库哈希>/`，校验后加载。若本机禁止加载，仍可使用 Calamine 和 rust_xlsxwriter。仅用 Rust 开发可将下面的 `required` 改为 `off`。未设置时优先复用已构建的库，构建条件不足时会提示并使用 Rust 版本。
 
 ```powershell
 cd src-tauri
+$env:SHEETFORGE_EXCELREADER = "required"
 
 # 运行格式化、静态检查与全部测试（含离屏 UI 测试与自动更新回滚测试）
 cargo fmt --all -- --check
@@ -81,7 +84,9 @@ cargo build --locked --release
 ```text
 src-tauri/
   build.rs / build_icon.rs   Windows 图标资源编译与嵌入（兼容 MSVC / MinGW）
+  excelreader/              ExcelReader 本机适配库、构建脚本及第三方声明
   src/
+    excelreader.rs           本机库加载、逐行读写与错误处理
     main.rs                  应用入口（默认启动 CPUI 原生界面）
     native_ui/
       mod.rs                 主壳层、三步顶栏、常驻输出底栏、自动更新弹窗与快捷键

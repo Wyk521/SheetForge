@@ -9,6 +9,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  SHEETFORGE_EXCELREADER: required
+
 jobs:
   postgres-integration:
     runs-on: ubuntu-24.04
@@ -43,6 +46,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libssl-dev libdbus-1-dev libxkbcommon-dev pkg-config
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.101
+
       - name: Use stable Rust
         run: rustup default stable
 
@@ -66,6 +73,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.101
 
       - name: Use stable Rust
         run: rustup default stable

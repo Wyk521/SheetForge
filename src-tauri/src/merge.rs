@@ -10,8 +10,8 @@ use crate::model::{
     build_output_plan, validate_mapping_targets, MergeOptions, OutputPlan, SourceKind, SourceTable,
 };
 use crate::scan::{
-    for_each_csv_row, for_each_xlsx_source_row, is_markup_workbook, is_xlsx_path,
-    open_detected_workbook, open_xlsx_workbook, read_markup_workbook, ScannedRows,
+    for_each_csv_row, is_markup_workbook, is_xlsx_path, open_detected_workbook,
+    read_markup_workbook, ScannedRows,
 };
 use anyhow::{anyhow, Context, Result};
 use calamine::{open_workbook_auto, Reader};
@@ -79,7 +79,7 @@ pub(crate) fn merge_tables(
         return Err(anyhow!("输出列数超过 XLSX 的 16,384 列限制"));
     }
 
-    let mut sink = XlsxSink::new(plan.clone())?;
+    let mut sink = XlsxSink::new(plan.clone(), output)?;
     #[cfg(test)]
     sink.set_fast_compression(options.fast_xlsx);
     // Keep the reader and XML writer busy concurrently. Only save once the
@@ -269,12 +269,21 @@ fn merge_appended<S: RowSink>(
                     let open = cached
                         .iter()
                         .any(Option::is_none)
-                        .then(|| open_xlsx_workbook(&table.path))
+                        .then(|| {
+                            crate::scan::MergeBook::open(
+                                &table.path,
+                                same_file
+                                    .iter()
+                                    .zip(&cached)
+                                    .filter(|(_, data)| data.is_none())
+                                    .map(|((_, t), _)| t.sheet_name.as_str()),
+                            )
+                        })
                         .transpose();
                     match open {
                         Ok(mut workbook) => {
                             for (&(sheet_index, sheet), data) in same_file.iter().zip(cached) {
-                                let mut consume = |row| {
+                                let consume = |row| {
                                     consume_append_row(
                                         sheet,
                                         row,
@@ -295,20 +304,11 @@ fn merge_appended<S: RowSink>(
                                 if let Some(data) = data {
                                     data.replay(offset, consume)
                                 } else {
-                                    for_each_xlsx_source_row(
-                                        workbook.as_mut().context("工作簿未打开")?,
+                                    workbook.as_mut().context("工作簿未打开")?.rows(
                                         &sheet.sheet_name,
                                         offset,
-                                        None,
-                                        |row| {
-                                            consume(
-                                                row.into_iter()
-                                                    .map(CellValue::from_calamine_owned)
-                                                    .collect(),
-                                            )
-                                        },
+                                        consume,
                                     )
-                                    .map(|_| ())
                                 }
                                 .with_context(|| format!("处理 {} 时失败", sheet.display_name()))?;
                             }

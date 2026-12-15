@@ -1323,3 +1323,64 @@ fn changed_header_reuses_sheet_bounds_and_skips_new_header_rows() {
     assert_eq!(rows[1][1], "0007");
     assert_eq!(rows[2][0], "尾行");
 }
+
+#[cfg(bundled_excelreader)]
+#[test]
+fn native_xlsx_preserves_late_text_and_sparse_coordinates_without_cache() {
+    use crate::scan::MergeBook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("稀疏混合列.xlsx");
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.write_row(4, 3, ["编号", "备注", "有效"]).unwrap();
+    for r in 5..505 {
+        sheet.write_number(r, 3, r).unwrap();
+    }
+    sheet.write_string(510, 3, "000007-C").unwrap();
+    sheet.write_boolean(510, 5, true).unwrap();
+    workbook.save(&path).unwrap();
+    let mut table = scan_file(&path).unwrap().0.remove(0);
+    assert_eq!(table.estimated_rows, 506);
+    let name = table.sheet_name.as_str();
+    let mut book = MergeBook::open(&path, [name].into_iter()).unwrap();
+    assert!(matches!(book, MergeBook::Native { .. }));
+    let mut seen = 0;
+    let err = book
+        .rows(name, 1, |_| {
+            seen += 1;
+            anyhow::bail!("提前结束")
+        })
+        .unwrap_err();
+    assert_eq!(seen, 1);
+    assert_eq!(err.to_string(), "提前结束");
+    table.scanned_rows = None;
+    let rows = merge_and_read_cells(vec![table], MergeOptions::default());
+    assert_eq!(rows.len(), 502);
+    assert_eq!(
+        rows[501],
+        [
+            Data::String("000007-C".into()),
+            Data::Empty,
+            Data::Bool(true)
+        ]
+    );
+}
+
+#[cfg(bundled_excelreader)]
+#[test]
+fn unsupported_elapsed_time_falls_back_for_entire_workbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("时长.xlsx");
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.write_string(0, 0, "工时").unwrap();
+    sheet
+        .write_number_with_format(1, 0, 1.5, &Format::new().set_num_format("[h]:mm:ss"))
+        .unwrap();
+    workbook.save(&path).unwrap();
+    let table = scan_file(&path).unwrap().0.remove(0);
+    let book =
+        crate::scan::MergeBook::open(&path, [table.sheet_name.as_str()].into_iter()).unwrap();
+    assert!(matches!(book, crate::scan::MergeBook::Classic(_)));
+    assert_eq!(table.estimated_rows, 1);
+}

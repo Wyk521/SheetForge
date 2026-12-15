@@ -33,6 +33,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked postgres_integration --
 
 ## 性能复测
 
+跨 XLSX 写入器对比见[百列工作簿实测](../docs/benchmarks/excelreader-100-columns.md)。两种写入器的 XML 排版和单元格引用方式不同，可用 `database::performance_matrix::run_stage` 的 `stream_hash` 和 `verify_output` 逐行比较内容。下文比较 XML 的历史脚本适合同一写入器下的变更。在新版本复跑旧 Rust 写入器时设置 `SHEETFORGE_EXCELREADER=off`。
+
 macOS/Linux 的 Python 3 和 `/usr/bin/time`；同一机器、同一 Rust 工具链和构建模式，基线与重构后各运行三次，期间避免运行其他重负载任务：
 
 ```sh

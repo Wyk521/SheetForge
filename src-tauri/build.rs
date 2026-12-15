@@ -1,8 +1,10 @@
+mod build_excelreader;
 #[cfg(all(feature = "cpui-ui", not(feature = "legacy-ui")))]
 #[path = "build_icon.rs"]
 mod build_icon;
 
 fn main() {
+    build_excelreader::prepare();
     #[cfg(feature = "legacy-ui")]
     tauri_build::build();
 

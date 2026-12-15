@@ -9,6 +9,7 @@ use super::{
 };
 use crate::file_cache::{Cache, FileVersion};
 use crate::model::SourceTable;
+use crate::{excelreader::Book, merge::CellValue};
 use anyhow::{bail, Context, Result};
 use calamine::{
     open_workbook, open_workbook_auto, Data, DataRef, Ods, Reader, Sheets, Xls, Xlsb, Xlsx,
@@ -96,6 +97,7 @@ pub(crate) fn open_detected_workbook(path: &Path) -> Result<Sheets<BufReader<Fil
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct XlsxStreamBounds {
+    native: bool,
     pub(crate) actual_start: Option<(u32, u32)>,
     pub(crate) actual_end: Option<(u32, u32)>,
     pub(crate) actual_columns: Option<(u32, u32)>,
@@ -103,6 +105,17 @@ pub(crate) struct XlsxStreamBounds {
 
 type BoundsKey = (PathBuf, String, FileVersion);
 static XLSX_BOUNDS: OnceLock<Mutex<Cache<BoundsKey, XlsxStreamBounds>>> = OnceLock::new();
+#[cfg(test)]
+pub(crate) fn scanned_natively(table: &SourceTable) -> bool {
+    FileVersion::read(&table.path).is_some_and(|version| {
+        let key = (table.path.clone(), table.sheet_name.clone(), version);
+        XLSX_BOUNDS
+            .get()
+            .and_then(|cache| cache.lock().ok()?.get(&key))
+            .is_some_and(|b| b.native)
+    })
+}
+
 pub(super) fn clear_bounds(path: &Path) {
     if let Some(cache) = XLSX_BOUNDS.get() {
         if let Ok(mut cache) = cache.lock() {
@@ -153,12 +166,17 @@ where
 }
 
 fn remember_bounds(workbook: &XlsxWorkbook, sheet: &str, bounds: &XlsxStreamBounds) {
-    if let (Some(key), Some(_)) = (bounds_key(workbook, sheet), bounds.actual_columns) {
+    if let Some(key) = bounds_key(workbook, sheet) {
+        store_bounds(key, *bounds);
+    }
+}
+fn store_bounds(key: BoundsKey, bounds: XlsxStreamBounds) {
+    if bounds.actual_columns.is_some() {
         if let Ok(mut cache) = XLSX_BOUNDS
             .get_or_init(|| Mutex::new(Cache::new(1024, 1024 * 1024)))
             .lock()
         {
-            cache.insert(key, *bounds, 512);
+            cache.insert(key, bounds, 512);
         }
     }
 }
@@ -243,6 +261,7 @@ where
     let max_rows = max_rows.unwrap_or(usize::MAX);
     if max_rows == 0 {
         return Ok(XlsxStreamBounds {
+            native: false,
             actual_start: None,
             actual_end: None,
             actual_columns: None,
@@ -311,6 +330,7 @@ where
     }
 
     Ok(XlsxStreamBounds {
+        native: false,
         actual_start,
         actual_end,
         actual_columns,
@@ -377,6 +397,27 @@ pub(super) fn scan_range_workbook_auto_headers(
 }
 
 pub(super) fn scan_xlsx_auto_headers(path: &Path) -> Result<Vec<SourceTable>> {
+    // A failed native scan has not published any data. Retry the whole book
+    // using Calamine, including ISO dates, elapsed-time formats and large files.
+    if let Some(version) = FileVersion::read(path) {
+        if let Some(mut book) = Book::open(path) {
+            let names = book.names.clone();
+            let result = scan_sheets(path, &names, Some(&version), true, |name, scan| {
+                book.read(name, |row, values| {
+                    values.each(|col, v| {
+                        scan.cell(row, col, &v);
+                        Ok(())
+                    })
+                })
+            });
+            if Some(&version) != FileVersion::read(path).as_ref() {
+                bail!("读取期间源文件已修改，请重新读取");
+            }
+            if let Ok(tables) = result {
+                return Ok(tables);
+            }
+        }
+    }
     match open_xlsx_workbook(path) {
         Ok(workbook) => scan_xlsx_reader_auto_headers(path, workbook),
         Err(primary_error) => match workbook_format(path)? {
@@ -390,79 +431,112 @@ pub(super) fn scan_xlsx_auto_headers(path: &Path) -> Result<Vec<SourceTable>> {
 
 // Sampling before we know the left edge must keep absolute column indices.
 // This also avoids a second complete bounds pass on sheets starting after A.
-fn scan_sheet(
-    workbook: &mut XlsxWorkbook,
-    name: &str,
-) -> Result<(Vec<Vec<String>>, XlsxStreamBounds, Option<Capture>)> {
-    workbook.unchanged()?;
-    let mut capture = workbook
-        .version
-        .as_ref()
-        .and_then(|v| Capture::start(v.size / workbook.sheet_names().len().max(1) as u64));
-    let mut samples = Vec::<Vec<(usize, String)>>::new();
-    let mut bounds = XlsxStreamBounds {
-        actual_start: None,
-        actual_end: None,
-        actual_columns: None,
-    };
-    let mut reader = workbook
-        .worksheet_cells_reader(name)
-        .with_context(|| format!("无法读取工作表 {name}"))?;
-    while let Some(cell) = reader.next_cell()? {
-        let value = cell.get_value();
+struct SheetScan {
+    samples: Vec<Vec<(usize, String)>>,
+    bounds: XlsxStreamBounds,
+    capture: Option<Capture>,
+}
+impl SheetScan {
+    fn cell(&mut self, row: u32, col: u32, value: &DataRef<'_>) {
         if empty_xlsx_cell(value) {
-            continue;
+            return;
         }
-        let (row, col) = cell.get_position();
-        let first = bounds.actual_start.get_or_insert((row, col)).0;
+        let first = self.bounds.actual_start.get_or_insert((row, col)).0;
         let index = row.saturating_sub(first);
-        bounds.actual_end = Some((row, col));
-        bounds.actual_columns = Some(match bounds.actual_columns {
+        self.bounds.actual_end = Some((row, col));
+        self.bounds.actual_columns = Some(match self.bounds.actual_columns {
             None => (col, col),
             Some((left, right)) => (left.min(col), right.max(col)),
         });
         if (index as usize) < AUTO_HEADER_ROWS {
-            samples.resize_with(samples.len().max(index as usize + 1), Vec::new);
-            samples[index as usize].push((col as usize, Data::from(value.clone()).to_string()));
+            self.samples
+                .resize_with(self.samples.len().max(index as usize + 1), Vec::new);
+            self.samples[index as usize]
+                .push((col as usize, Data::from(value.clone()).to_string()));
         }
-        if let Some(builder) = capture.as_mut() {
+        if let Some(builder) = self.capture.as_mut() {
             if builder.cell(index, col, value).is_none() {
-                capture = None;
+                self.capture = None;
             }
         }
     }
-    drop(reader);
-    workbook.unchanged()?;
-    remember_bounds(workbook, name, &bounds);
-    let origin = bounds.actual_columns.map_or(0, |(left, _)| left as usize);
-    samples.resize_with(
-        AUTO_HEADER_ROWS.min(xlsx_estimated_rows(&bounds, 0) as usize),
-        Vec::new,
-    );
-    let rows = samples
-        .into_iter()
-        .map(|cells| {
-            let mut row = Vec::new();
-            for (col, text) in cells {
-                let i = col - origin;
-                if row.len() <= i {
-                    row.resize(i + 1, String::new());
+
+    fn finish(self) -> (Vec<Vec<String>>, XlsxStreamBounds, Option<Capture>) {
+        let Self {
+            mut samples,
+            bounds,
+            capture,
+        } = self;
+        let origin = bounds.actual_columns.map_or(0, |(left, _)| left as usize);
+        samples.resize_with(
+            AUTO_HEADER_ROWS.min(xlsx_estimated_rows(&bounds, 0) as usize),
+            Vec::new,
+        );
+        let rows = samples
+            .into_iter()
+            .map(|cells| {
+                let mut row = Vec::new();
+                for (col, text) in cells {
+                    let i = col - origin;
+                    if row.len() <= i {
+                        row.resize(i + 1, String::new());
+                    }
+                    row[i] = text;
                 }
-                row[i] = text;
-            }
-            row
-        })
-        .collect();
-    Ok((rows, bounds, capture))
+                row
+            })
+            .collect();
+        (rows, bounds, capture)
+    }
 }
 
-pub(super) fn scan_xlsx_reader_auto_headers(
+fn scan_xlsx_reader_auto_headers(
     path: &Path,
     mut workbook: XlsxWorkbook,
 ) -> Result<Vec<SourceTable>> {
+    let version = workbook.version.clone();
+    scan_sheets(
+        path,
+        &workbook.sheet_names(),
+        version.as_ref(),
+        false,
+        |name, scan| {
+            workbook.unchanged()?;
+            let mut reader = workbook
+                .worksheet_cells_reader(name)
+                .with_context(|| format!("无法读取工作表 {name}"))?;
+            while let Some(cell) = reader.next_cell()? {
+                let (row, col) = cell.get_position();
+                scan.cell(row, col, cell.get_value());
+            }
+            drop(reader);
+            workbook.unchanged()
+        },
+    )
+}
+
+fn scan_sheets(
+    path: &Path,
+    names: &[String],
+    version: Option<&FileVersion>,
+    native: bool,
+    mut read: impl FnMut(&str, &mut SheetScan) -> Result<()>,
+) -> Result<Vec<SourceTable>> {
     let mut result = Vec::new();
-    for sheet_name in workbook.sheet_names().to_vec() {
-        let (sample_rows, bounds, capture) = scan_sheet(&mut workbook, &sheet_name)?;
+    let mut scanned = Vec::new();
+    for sheet_name in names {
+        let mut scan = SheetScan {
+            samples: Vec::new(),
+            bounds: XlsxStreamBounds {
+                native,
+                actual_start: None,
+                actual_end: None,
+                actual_columns: None,
+            },
+            capture: version.and_then(|v| Capture::start(v.size / names.len() as u64)),
+        };
+        read(sheet_name, &mut scan)?;
+        let (sample_rows, bounds, capture) = scan.finish();
         if sample_rows.is_empty() {
             continue;
         }
@@ -477,7 +551,7 @@ pub(super) fn scan_xlsx_reader_auto_headers(
         let estimated_rows = xlsx_estimated_rows(&bounds, suggested);
         let mut table = source_table_from_headers(
             path,
-            sheet_name,
+            sheet_name.clone(),
             suggested,
             1,
             suggested,
@@ -485,11 +559,17 @@ pub(super) fn scan_xlsx_reader_auto_headers(
             estimated_rows,
         );
         if let (Some(capture), Some(version), Some((origin, _))) =
-            (capture, workbook.version.clone(), bounds.actual_columns)
+            (capture, version.cloned(), bounds.actual_columns)
         {
             table.scanned_rows = capture.finish(&table, version, origin);
         }
+        if let Some(v) = version {
+            scanned.push(((path.to_owned(), sheet_name.clone(), v.clone()), bounds));
+        }
         result.push(table);
+    }
+    for (key, bounds) in scanned {
+        store_bounds(key, bounds);
     }
     Ok(result)
 }
@@ -743,5 +823,96 @@ impl SheetReader {
             header_rows,
             source.suggested_header_row,
         )
+    }
+}
+
+// Only reopen natively after a complete successful scan of the same revision.
+// Never retry after a consumer has received a row (especially PostgreSQL COPY).
+pub(crate) enum MergeBook {
+    Classic(Box<XlsxWorkbook>),
+    Native {
+        path: PathBuf,
+        version: FileVersion,
+        book: Book,
+        origins: std::collections::HashMap<String, (u32, u32)>,
+    },
+}
+impl MergeBook {
+    pub fn open<'a>(path: &Path, sheets: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let version = FileVersion::read(path);
+        let native = (|| {
+            let v = version.as_ref()?;
+            let origins = sheets
+                .map(|name| {
+                    let b = XLSX_BOUNDS.get()?.lock().ok()?.get(&(
+                        path.to_owned(),
+                        name.to_owned(),
+                        v.clone(),
+                    ))?;
+                    if !b.native {
+                        return None;
+                    }
+                    Some((name.to_owned(), (b.actual_start?.0, b.actual_columns?.0)))
+                })
+                .collect::<Option<_>>()?;
+            Some(Self::Native {
+                path: path.to_owned(),
+                version: v.clone(),
+                book: Book::open(path)?,
+                origins,
+            })
+        })();
+        match native {
+            Some(book) => Ok(book),
+            None => Ok(Self::Classic(Box::new(open_xlsx_workbook(path)?))),
+        }
+    }
+    pub fn rows(
+        &mut self,
+        sheet: &str,
+        offset: usize,
+        mut consume: impl FnMut(Vec<CellValue>) -> Result<()>,
+    ) -> Result<()> {
+        let (path, version, book, origins) = match self {
+            Self::Native {
+                path,
+                version,
+                book,
+                origins,
+            } => (path, version, book, origins),
+            Self::Classic(book) => {
+                return for_each_xlsx_source_row(book, sheet, offset, None, |row| {
+                    consume(
+                        row.into_iter()
+                            .map(CellValue::from_calamine_owned)
+                            .collect(),
+                    )
+                })
+                .map(|_| ());
+            }
+        };
+        let &(top, left) = origins.get(sheet).context("工作表未扫描")?;
+        if FileVersion::read(path).as_ref() != Some(version) {
+            bail!("读取期间源文件已修改，请重新读取");
+        }
+        book.read(sheet, |row, values| {
+            if row < top || ((row - top) as usize) < offset {
+                return Ok(());
+            }
+            let mut data = Vec::new();
+            values.each(|col, value| {
+                if !empty_xlsx_cell(&value) {
+                    let i = col.checked_sub(left).context("工作表列范围已变化")? as usize;
+                    data.resize(i, CellValue::Empty);
+                    data.push(CellValue::from_calamine_owned(Data::from(value)));
+                }
+                Ok(())
+            })?;
+            consume(data)
+        })?;
+        if FileVersion::read(path).as_ref() != Some(version) {
+            bail!("读取期间源文件已修改，请重新读取");
+        }
+        Ok(())
     }
 }
